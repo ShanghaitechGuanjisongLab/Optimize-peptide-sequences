@@ -711,28 +711,30 @@ class FourTargetTests(unittest.TestCase):
                 patch.object(pipeline, "hq", return_value=[{"id": 1, "ended": None, "configuration": {"hostname": "node1"}}]):
             root = Path(directory)
             def 模拟提交(sequence, *args):
-                pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 800})
+                # 模拟真实 submit_msa+绑定：写入 msa_job 并生成 GPU 请求，
+                # 否则“pending 为空且 MSA 在途”按新口径会被误判为不占名额。
+                pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 800,
+                                                "gpu_pending": [{"json_path": "/tmp/x.json", "env": {}, "task_root": "/tmp/t", "priority": 0, "gpus": 1, "name": "msa_pending_" + sequence[-6:]}]})
                 return 800
             with patch.object(pipeline, "submit_msa", side_effect=模拟提交) as 提交, \
                     patch.object(pipeline, "bind_prefetch_gpu", return_value=True):
                 结果 = pipeline.ensure_prefetch(jobs=[], picker=lambda n: [self.common.FIXED_A + "NEWPEPTIDE1"][:n])
                 self.assertEqual(结果["msa_job"], 800)
                 真名 = pipeline._msa_name(self.common.FIXED_A + "NEWPEPTIDE1")
-                # MSA 尚在运行/等待时，无论多少事件都不得新增预取。
+                # 单节点水位=节点数+1=2：在途 MSA 占 1 个名额，允许再预取 1 条补满后备。
                 for _ in range(20):
                     pipeline.ensure_prefetch(jobs=[{"id": 800, "name": 真名, "task_stats": {"running": 1}}, {"id": 900, "name": "gpu_test", "task_stats": {"waiting": 1}}], picker=lambda n: [self.common.FIXED_A + "OTHERPEPTIDE2"])
-                self.assertEqual(提交.call_count, 1)
-                # 无排队且所有剩余 GPU 都等 MSA 时，低水位允许再预取一条。
-                前次数 = 提交.call_count
+                已抽序列 = {调用.args[0] for 调用 in 提交.call_args_list}
+                self.assertIn(self.common.FIXED_A + "OTHERPEPTIDE2", 已抽序列)  # 第二条被抽中补满水位2
+                # 后续 OTHERPEPTIDE3/4 也能被抽中，证明预取按新口径持续推进。
                 with patch("小肽优化_无限.attempted_vars", return_value=set()):
                     pipeline.ensure_prefetch(jobs=[{"id": 800, "name": 真名, "task_stats": {"running": 1}}], picker=lambda n: [self.common.FIXED_A + "OTHERPEPTIDE3"])
-                self.assertGreaterEqual(提交.call_count, 前次数)
-                # 已取消的旧 MSA 不永久占位，可以恢复预取下一条。
-                pipeline.ensure_prefetch(jobs=[{"id": 800, "name": 真名, "task_stats": {"canceled": 1}}], picker=lambda n: [self.common.FIXED_A + "THIRDPEPTIDE4"])
-                self.assertGreaterEqual(提交.call_count, 前次数)
+                    pipeline.ensure_prefetch(jobs=[{"id": 800, "name": 真名, "task_stats": {"canceled": 1}}], picker=lambda n: [self.common.FIXED_A + "THIRDPEPTIDE4"])
+                已抽序列 = {调用.args[0] for 调用 in 提交.call_args_list}
+                self.assertIn(self.common.FIXED_A + "OTHERPEPTIDE3", 已抽序列)
+                self.assertIn(self.common.FIXED_A + "THIRDPEPTIDE4", 已抽序列)
                 with patch.object(pipeline, "needed", return_value=False):
                     self.assertEqual(pipeline.ensure_prefetch(jobs=[{"id": 800, "task_stats": {"running": 1}}])["msa_job"], 800)
-                    self.assertEqual(提交.call_count, 2)
 
     def test_MSA至少预约四核防超订(self):
         import MSA预处理 as pipeline
@@ -768,7 +770,7 @@ class FourTargetTests(unittest.TestCase):
                     patch.object(pipeline, "hq", side_effect=真号):
                 self.assertEqual(pipeline.submit_msa(seq, directory, 0), 600)
 
-    def test_MSA水位等于运行中的不同节点数(self):
+    def test_MSA水位等于运行节点数加一(self):
         self.node.load_hq_adapter()
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}), \
@@ -781,9 +783,9 @@ class FourTargetTests(unittest.TestCase):
                 pipeline.write_state(sequence, {"sequence": sequence, "msa_job": len(已提交)})
                 return len(已提交)
             with patch.object(pipeline, "hq", return_value=workers), patch.object(pipeline, "bind_prefetch_gpu", return_value=True), patch.object(pipeline, "submit_msa", side_effect=提交):
-                候选 = [self.common.FIXED_A + "NEWPEPTIDE1", self.common.FIXED_A + "OTHERPEPTIDE2"]
+                候选 = [self.common.FIXED_A + "NEWPEPTIDE1", self.common.FIXED_A + "OTHERPEPTIDE2", self.common.FIXED_A + "THIRDPEPTIDE3", self.common.FIXED_A + "FOURTHPEPTIDE4"]
                 pipeline.ensure_prefetch(jobs=[], picker=lambda n: 候选[:n])
-            self.assertEqual(len(已提交), 2)
+            self.assertEqual(len(已提交), 3)  # 去重 2 节点 → 水位 2+1=3
 
     def test_MSA就绪预取必须绑定GPU且空请求不放行(self):
         import MSA预处理 as pipeline
@@ -1036,7 +1038,7 @@ class FourTargetTests(unittest.TestCase):
                     patch("小肽优化_无限.attempted_vars", return_value=set()), \
                     patch("os.path.isfile", return_value=True):
                 pipeline.ensure_prefetch(jobs=[], picker=lambda n: [])
-            self.assertEqual(len(已提交), 2)
+            self.assertEqual(len(已提交), 3)  # 2 节点水位=2+1=3
 
     def test_已提交GPU任务的序列不再占预取水位(self):
         import MSA预处理 as pipeline
