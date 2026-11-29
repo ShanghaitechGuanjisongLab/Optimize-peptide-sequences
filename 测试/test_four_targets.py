@@ -770,7 +770,7 @@ class FourTargetTests(unittest.TestCase):
                     patch.object(pipeline, "hq", side_effect=真号):
                 self.assertEqual(pipeline.submit_msa(seq, directory, 0), 600)
 
-    def test_MSA水位等于运行节点数加一(self):
+    def test_MSA水位等于运行节点数两倍(self):
         self.node.load_hq_adapter()
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}), \
@@ -785,7 +785,7 @@ class FourTargetTests(unittest.TestCase):
             with patch.object(pipeline, "hq", return_value=workers), patch.object(pipeline, "bind_prefetch_gpu", return_value=True), patch.object(pipeline, "submit_msa", side_effect=提交):
                 候选 = [self.common.FIXED_A + "NEWPEPTIDE1", self.common.FIXED_A + "OTHERPEPTIDE2", self.common.FIXED_A + "THIRDPEPTIDE3", self.common.FIXED_A + "FOURTHPEPTIDE4"]
                 pipeline.ensure_prefetch(jobs=[], picker=lambda n: 候选[:n])
-            self.assertEqual(len(已提交), 3)  # 去重 2 节点 → 水位 2+1=3
+            self.assertEqual(len(已提交), 4)  # 去重 2 节点 → 水位 2×2=4
 
     def test_MSA就绪预取必须绑定GPU且空请求不放行(self):
         import MSA预处理 as pipeline
@@ -1038,7 +1038,7 @@ class FourTargetTests(unittest.TestCase):
                     patch("小肽优化_无限.attempted_vars", return_value=set()), \
                     patch("os.path.isfile", return_value=True):
                 pipeline.ensure_prefetch(jobs=[], picker=lambda n: [])
-            self.assertEqual(len(已提交), 3)  # 2 节点水位=2+1=3
+            self.assertEqual(len(已提交), 4)  # 2 节点水位=2×2=4
 
     def test_已提交GPU任务的序列不再占预取水位(self):
         import MSA预处理 as pipeline

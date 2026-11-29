@@ -236,11 +236,11 @@ def bind_prefetch_gpu(sequence, fresh=False):
 
 
 def ensure_prefetch(jobs=None, picker=None):
-    """MSA 就绪、GPU 未启动的后备小肽数 = 在线节点数 + 1。
-    +1 的目的：即使所有节点都在算 MSA，队列里也始终有下一条可放行，不空等。"""
+    """MSA 就绪、GPU 未启动的后备小肽数 = 在线节点数 × 2。
+    2 倍的目的：即使所有节点都在算 MSA，队列里也始终有下一条可放行，不空等。"""
     jobs = hq("job", "list", "--all") if jobs is None else jobs
     在线 = [worker for worker in hq("worker", "list") if worker.get("ended") is None]
-    目标水位 = len({worker.get("configuration", {}).get("hostname") for worker in 在线}) + 1
+    目标水位 = len({worker.get("configuration", {}).get("hostname") for worker in 在线}) * 2
     states = _read_states()
     索引 = {job["id"]: job for job in jobs}
     # 任务名 → 是否已提交（运行/等待）；名字以序列为键聚合，用于“全部已提交不占名额”判定
