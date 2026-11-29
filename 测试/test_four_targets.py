@@ -1033,7 +1033,8 @@ class FourTargetTests(unittest.TestCase):
                     patch.object(pipeline, "submit_msa", side_effect=提交), \
                     patch("小肽数据库.load_sequence_registry", return_value={}), \
                     patch("小肽数据库.load_database", return_value={}), \
-                    patch("小肽优化_无限.attempted_vars", return_value=set()):
+                    patch("小肽优化_无限.attempted_vars", return_value=set()), \
+                    patch("os.path.isfile", return_value=True):
                 pipeline.ensure_prefetch(jobs=[], picker=lambda n: [])
             self.assertEqual(len(已提交), 2)
 
@@ -1043,8 +1044,12 @@ class FourTargetTests(unittest.TestCase):
             seq = self.common.SEQ_202
             pipeline.write_state(seq, {"sequence": seq, "msa_job": 3, "gpu_pending": [{"json_path": "/tmp/x.json", "env": {}, "task_root": "/tmp/t", "priority": 118, "gpus": 1, "name": "s_htr1a"}]})
             撞号 = [{"info": {"id": 3, "name": "s49339db8_asic1a_s7016", "task_stats": {"running": 1}}}]
+            def 假hq(*参数, **关键字):
+                if 参数[:2] == ("job", "list"):
+                    return [{"id": 3, "name": "s49339db8_asic1a_s7016", "task_stats": {"running": 1}}]
+                return 撞号
             with patch.object(pipeline.cache, "load", return_value=None), \
-                    patch.object(pipeline, "hq", return_value=撞号), \
+                    patch.object(pipeline, "hq", side_effect=假hq), \
                     patch.object(pipeline, "submit_msa") as 提交:
                 pipeline.advance_pending()
             提交.assert_not_called()

@@ -283,10 +283,11 @@ def ensure_prefetch(jobs=None, picker=None):
         seq = state.get("sequence")
         if not seq or state.get("gpu_ids") or state.get("msa_job") is not None or not needed(seq):
             continue
-        _, priorities = 各靶标优先级(seq)
-        submit_msa(seq, str(_state_root()), max(priorities.values(), default=0))
-        if not state.get("gpu_pending"):
-            bind_prefetch_gpu(seq)
+        if state.get("gpu_pending") and os.path.isfile(state["gpu_pending"][0]["json_path"]):
+            _, priorities = 各靶标优先级(seq)
+            submit_msa(seq, str(_state_root()), max(priorities.values(), default=0))
+        else:
+            bind_prefetch_gpu(seq)  # 请求已清理（陈旧MSA号休眠时清空）：按序列状态重建
         可供应.append(read_state(seq))
         print(f"按水位恢复待算小肽 MSA：{seq[:16]}…", flush=True)
     if len(可供应) >= 目标水位:
@@ -309,6 +310,27 @@ def advance_pending(only_ids=None):
     import af3任务 as adapter
     replacements = {}
     states = _read_states()
+    # 账本重置后陈旧 gpu_ids 会撞到别人的新任务号（字典映射只比编号不比名字曾致 resolve_ids 把陈旧状态误判为“已放行”→wait 死等别人的号→10连崩→80G作业连带终止，2026-11-29）。先按“号在队且名字匹配本序列请求”核验，撞号的整段作废：清 gpu_ids，msa_job 置休眠，请求留给 ensure_prefetch 重建。
+    现役 = {}
+    try:
+        现役 = {(j.get("info", j)).get("id"): (j.get("info", j)).get("name") for j in hq("job", "list", "--all")}
+    except (RuntimeError, OSError, ValueError):
+        现役 = None  # 查询失败时跳过核验，交给既有容错路径
+    if 现役 is not None:
+        for state in states:
+            sequence = state.get("sequence")
+            ids = state.get("gpu_ids")
+            if not sequence or not ids:
+                continue
+            请求名 = {r.get("name") for r in state.get("gpu_pending") or []}
+            if any(编号 in 现役 and 现役[编号] in 请求名 for 编号 in ids):
+                continue
+            state["gpu_ids"] = []
+            if state.get("msa_job") is not None and needed(sequence):
+                state["msa_job"] = None
+            state["gpu_pending"] = []
+            write_state(sequence, state)
+            print(f"序列 {sequence[:16]}… 的 GPU 号撞账本作废，已置待重建", flush=True)
     _活动名缓存 = {}
     _评分缓存 = {}
 
@@ -366,8 +388,11 @@ def advance_pending(only_ids=None):
                 continue  # 运行/等待/已完成但缓存未就绪：继续等
             if job is not None and (only_ids is None or job_id in only_ids):
                 raise RuntimeError(f"MSA 任务 {job_id} 未成功，拒绝放行 GPU 推理")
-            # MSA 丢失/失败：置休眠，由 ensure_prefetch 按水位逐条恢复，禁止一次性全部重提
+            # MSA 丢失/失败：置休眠，由 ensure_prefetch 按水位逐条恢复，禁止一次性全部重提。
+            # 必须同时清掉 gpu_pending：否则 refill 的 register_gpu 仍会把请求
+            # 挂在死号上（submit_msa 见 msa_job 非空直接返回旧号），pending 越积越多却永远等不到 MSA 完成——2026-11-29 实测该循环致守护反复退出、80G作业多次被连带终止。
             state["msa_job"] = None
+            state["gpu_pending"] = []
             write_state(sequence, state)
             continue
         有效请求 = [r for r in state.get("gpu_pending", []) if os.path.isfile(r["json_path"])]
@@ -401,7 +426,21 @@ def advance_pending(only_ids=None):
 def resolve_ids(ids):
     current = set(ids)
     states = _read_states()
-    replacements = {state["msa_job"]: state["gpu_ids"] for state in states if state.get("msa_job") in current and state.get("gpu_ids")}
+    # msa_job→gpu_ids 映射必须核验名字：陈旧号撞新任务时不得当成“已放行”。
+    名字索引 = {}
+    try:
+        名字索引 = {(j.get("info", j)).get("id"): (j.get("info", j)).get("name") for j in hq("job", "list", "--all")}
+    except (RuntimeError, OSError, ValueError):
+        名字索引 = None
+    replacements = {}
+    for state in states:
+        mid = state.get("msa_job")
+        if mid not in current or not state.get("gpu_ids"):
+            continue
+        if 名字索引 is not None:
+            if 名字索引.get(mid) != _msa_name(state.get("sequence", "")):
+                continue  # 号已不属于本序列的 MSA，不能替换等待集
+        replacements[mid] = state["gpu_ids"]
     改号 = {}
     for state in states:
         改号.update({int(old): int(new) for old, new in (state.get("gpu_replaced") or {}).items()})

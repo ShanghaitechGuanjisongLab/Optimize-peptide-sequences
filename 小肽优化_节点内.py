@@ -332,7 +332,15 @@ def run_af3_cycle_hq(bundle_dir, out_dir=None, priority=0):
                     if db.find_summary(db.canonical_dir(tag, target.upper())):
                         continue  # 结果已在盘上，无需重跑
                 if stem not in stem2file:
-                    raise
+                    # resolve_ids 把陈旧状态的错误 gpu_ids 注入等待集时，id2stem 里查不到名字。不要 raise 致守护退出：按 MSA 状态里该号的请求名尝试接管；仍无法定位才跳过（下一轮 drain_backlog 会按需重建）。
+                    import MSA预处理 as pipeline
+                    候选名 = next((r.get("name") for s in pipeline._read_states()
+                                 for r in s.get("gpu_pending") or []
+                                 if 编号 in (s.get("gpu_ids") or [])), None)
+                    if 候选名 and 候选名 in active:
+                        rebuilt.append(active[候选名])
+                        print(f"     ♻️ 号 {编号} 撞账本，按请求名 {候选名} 接管", flush=True)
+                    continue
                 new_id = mod.submit(os.path.join(bundle_dir, stem2file[stem]),
                                     env, task_root,
                                     priority=job_priority(stem2file[stem]))
