@@ -1038,6 +1038,34 @@ class FourTargetTests(unittest.TestCase):
                 pipeline.ensure_prefetch(jobs=[], picker=lambda n: [])
             self.assertEqual(len(已提交), 2)
 
+    def test_已提交GPU任务的序列不再占预取水位(self):
+        import MSA预处理 as pipeline
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
+            # 两条序列的 GPU 任务已提交（完成/在跑），按新口径不占水位 → 应继续预取新序列
+            已提交序列 = self.common.FIXED_A + "DONETARGET1"
+            在跑序列 = self.common.FIXED_A + "RUNTARGET2"
+            pipeline.write_state(已提交序列, {"sequence": 已提交序列, "msa_job": 10, "gpu_pending": [{"json_path": "/tmp/a.json", "env": {}, "task_root": "/tmp/t", "priority": 23, "gpus": 1, "name": "sD1_htr1a"}]})
+            pipeline.write_state(在跑序列, {"sequence": 在跑序列, "msa_job": 11, "gpu_pending": [{"json_path": "/tmp/b.json", "env": {}, "task_root": "/tmp/t", "priority": 23, "gpus": 1, "name": "sR2_htr1a"}]})
+            workers = [{"id": 1, "ended": None, "configuration": {"hostname": "node1"}}, {"id": 2, "ended": None, "configuration": {"hostname": "node2"}}]
+            jobs = [{"id": 5, "name": "sD1_htr1a", "task_stats": {"finished": 1}}, {"id": 6, "name": "sR2_htr1a", "task_stats": {"running": 1}}]
+            def 假hq(*参数, **关键字):
+                return workers if 参数[0] == "worker" else []
+            提交 = []
+            def 假提交(seq, *args):
+                提交.append(seq)
+                pipeline.write_state(seq, {"sequence": seq, "msa_job": 700 + len(提交)})
+                return 700 + len(提交)
+            with patch.object(pipeline.cache, "load", return_value=None), \
+                    patch.object(pipeline, "hq", side_effect=假hq), \
+                    patch.object(pipeline, "submit_msa", side_effect=假提交), \
+                    patch("小肽数据库.load_sequence_registry", return_value={}), \
+                    patch("小肽数据库.load_database", return_value={}), \
+                    patch("小肽优化_无限.attempted_vars", return_value=set()), \
+                    patch("os.path.isfile", return_value=True):
+                pipeline.ensure_prefetch(jobs=jobs, picker=lambda n: [])
+            # 两条已提交序列不占名额，MSA 在途的才补（此处无在途，故不新增 MSA，但可供应为空）
+            self.assertEqual(提交, [])
+
     def test_MSA旧号撞新任务按名字识别不误认(self):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):

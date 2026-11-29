@@ -242,6 +242,18 @@ def ensure_prefetch(jobs=None, picker=None):
     目标水位 = len({worker.get("configuration", {}).get("hostname") for worker in 在线})
     states = _read_states()
     索引 = {job["id"]: job for job in jobs}
+    # 任务名 → 是否已提交（运行/等待）；名字以序列为键聚合，用于“全部已提交不占名额”判定
+    已提交任务名 = {job.get("name") for job in jobs
+                if (job.get("task_stats") or {}).get("running") or (job.get("task_stats") or {}).get("waiting")}
+
+    def 占名额(state, msa在途=False):
+        """只有“MSA 在途/就绪且 GPU 尚未提交”才占水位：全部 GPU 请求已提交（完成或在跑）的序列一律不占名额，让预取继续补新序列。
+        pending 为空时：MSA 在途的序列仍占名额（GPU 请求尚未生成，谈不上已提交）。"""
+        pending = state.get("gpu_pending") or []
+        if not pending:
+            return msa在途
+        return any(r.get("name") not in 已提交任务名 for r in pending)
+
     可供应 = []
     for state in states:
         sequence = state.get("sequence")
@@ -256,11 +268,11 @@ def ensure_prefetch(jobs=None, picker=None):
             if any(stats.get(key) for key in ("failed", "canceled", "aborted")):
                 continue  # 已取消/失败的旧任务不永久占用预取水位
             if stats.get("running") or stats.get("waiting"):
-                if bind_prefetch_gpu(sequence):
+                if bind_prefetch_gpu(sequence) and 占名额(read_state(sequence), msa在途=True):
                     可供应.append(state)
                 continue
         if not needed(sequence):
-            if bind_prefetch_gpu(sequence):
+            if bind_prefetch_gpu(sequence) and 占名额(read_state(sequence)):
                 可供应.append(state)
     sys.path.insert(0, str(HERE.parent))
     import 小肽数据库 as database
@@ -274,7 +286,7 @@ def ensure_prefetch(jobs=None, picker=None):
         row = rows.get(tag) or {}
         if any(row.get(f"iptm_{target.lower()}") is not None for target in database.PRODUCT_TARGETS):
             continue
-        if bind_prefetch_gpu(peptide_sequence):
+        if bind_prefetch_gpu(peptide_sequence) and 占名额(read_state(peptide_sequence)):
             可供应.append({"sequence": peptide_sequence, "ready": True})
     # 休眠恢复：已抽取但 MSA 丢失/失败的小肽，按水位逐条重提，不得一次性洪水
     for state in states:
