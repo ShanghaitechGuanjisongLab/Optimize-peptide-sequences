@@ -6,8 +6,8 @@
 #   旧：监督**登录节点上的常驻 Python 驱动**。它脆弱，因为本机把所有交互进程       塞进同一个 cgroup /system.slice/sshd.service 且 loginctl 查不到会话，
 #       setsid 逃不出去 → 会话被清理时驱动无声消失（已发生两次，一次 GPU       空转 8h22m、29 个结果滞留未入库）。
 #   新：监督**计算节点上的长驻 SLURM 作业**（小肽优化_节点内.py，由 作业脚本/AF3循环作业.sh 包装，时限 = 分区 MaxTime 5 天）。
-#       搜索循环整个跑在作业内部，计算节点不受登录会话清理影响，也不会被       抢占（PreemptMode=OFF）。看门狗职责退化为“队列里没有它了就再交一个”
-#       —— 正常情况下每 5 天才动作一次。
+#       搜索循环整个跑在作业内部，计算节点不受登录会话清理影响，也不会被       抢占（PreemptMode=OFF）。看门狗先检查 HQ Server；Server 在线就不申请。
+#       只有 Server 离线且 Slurm 中没有主服务候选时才补交。
 #
 # 为何仍需看门狗：作业跑满 5 天时限会正常退出；也可能因节点故障/被管理员取消而中断。此时需要有人续交下一个作业，而登录节点上不该常驻任何进程。
 # crond 运行在自己的 service cgroup，天然免疫 sshd 会话清理，是唯一可靠宿主。
@@ -48,26 +48,26 @@ fi
 # ---- 用户显式停用 → 尊重，不提交 ----
 [[ -f "$DISABLED" ]] && exit 0
 
-log "检查逐档申请缺口（靶标=$TARGETS，每轮 $CYCLE_SEQS 序列）"
-
-# 预检查由 submit_loop_job() 内部把关（PREFLIGHT_OK 为假时它会拒绝提交）。
-# 这里把 stdout/stderr 一并留痕到日志，便于事后排查“为什么没交上去”。
-out="$(python -u - <<PY 2>&1
-import re
-import sys
-sys.path.insert(0, "$REPO")
-import 小肽优化_本地集群 as loc
-loc.ensure_local_ready()                                  # 预检查 + 数据库解压跟进
-# 分隔符兼容 ',' 与 '+'：经 SLURM --export 下发时只能用 '+'（逗号会被截断）
-targets = [t for t in re.split(r"[,+]", "$TARGETS") if t]
-print("submit:", loc.submit_loop_job(targets, $CYCLE_SEQS))
-PY
-)"
+# Server 在线时不申请任何新分配，即使 Slurm 队列暂时没有 pepopt-loop。
+TASKCTL_HOME="${TASKCTL_HOME:-$REPO/../任务中间层}"
+STATE_DIR="${TASKCTL_STATE:-$TASKCTL_HOME/运行状态}"
+HQ="$TASKCTL_HOME/bin/hq"
+if [[ -x "$HQ" ]] && HQ_SERVER_DIR="$STATE_DIR/server" "$HQ" server info >/dev/null 2>&1; then
+  log "HQ Server 在线，不申请新作业"
+  exit 0
+fi
+log "HQ Server 离线，检查主循环作业是否存在（$JOB_NAME / hq-bootstrap-*）"
+if squeue -u "${USER:-liuzhen1}" -h -o '%j' | grep -qE '^pepopt-loop$|^hq-bootstrap-'; then
+  log "主循环在线，不动作"
+  exit 0
+fi
+log "主循环不在队列，补交 $JOB_NAME"
+out="$(bash "$REPO/运行.sh" loop 2>&1)"
 rc=$?
 echo "$out" | tail -6 | sed 's/^/    | /' >> "$WLOG"
 if [[ "$rc" -eq 0 ]]; then
-  log "逐档申请检查完成；已有档位不重复提交"
+  log "补交完成；首次逐档申请由主循环内部完成，后续扩容交给 autoscale"
 else
-  log "提交未成功（rc=$rc），下个周期重试"
+  log "补交未成功（rc=$rc），下个周期重试"
 fi
 exit 0

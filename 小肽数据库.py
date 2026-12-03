@@ -260,11 +260,70 @@ def _read_csv(path, fields):
                 rows.append({c: (r.get(c) or "") for c in fields})
     except (OSError, csv.Error):
         pass
+    # NFS 上 os.replace 后另一节点可能读到空文件（新 inode 已建但数据未 flush）。空表会误导 upsert_result 只写新行、把主表覆盖成个位数——必须重试而非当空表。
+    if not rows and os.path.getsize(path) > 0:
+        import time
+        for _ in range(5):
+            time.sleep(0.2)
+            try:
+                with open(path, newline="", encoding="utf-8") as f:
+                    for r in csv.DictReader(f):
+                        rows.append({c: (r.get(c) or "") for c in fields})
+            except (OSError, csv.Error):
+                pass
+            if rows:
+                break
     return rows
 
 
 def _now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+@写锁()
+def reserve_resample_seed():
+    """分配一个跨进程重启唯一的种子，历史补采取值最高为 100001。"""
+    root = db_root()
+    path = os.path.join(root, "resample_seed.txt")
+    try:
+        with open(path, encoding="ascii") as stream:
+            seed = int(stream.read()) + 1
+    except FileNotFoundError:
+        seed = 100002
+    if not 100002 <= seed < 2**31:
+        raise ValueError("补采种子超出可分配范围")
+    descriptor, temporary = tempfile.mkstemp(dir=root, prefix=".resample-seed-")
+    try:
+        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+            stream.write(f"{seed}\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+    return seed
+
+
+def _read_master_for_update():
+    """完整读取主表；读失败时禁止继续整表重写。"""
+    路径 = paths()
+    try:
+        文件 = open(路径["master_csv"], newline="", encoding="utf-8")
+    except FileNotFoundError as error:
+        if os.path.exists(os.path.join(路径["root"], "乘积口径.json")):
+            raise RuntimeError("主表暂不可见，拒绝写入已初始化数据库") from error
+        return []
+    with 文件:
+        读取器 = csv.DictReader(文件, strict=True)
+        if "tag" not in (读取器.fieldnames or ()):
+            raise ValueError("主表缺少 tag 表头，拒绝写入")
+        记录 = []
+        for 行 in 读取器:
+            if not 行.get("tag") or None in 行 or None in 行.values():
+                raise ValueError("主表存在不完整记录，拒绝写入")
+            记录.append({列: 行.get(列, "") for 列 in MASTER_FIELDS})
+        return 记录
 
 
 @写锁()
@@ -403,7 +462,7 @@ def upsert_result(tag, target, iptm, ranking=None, peptide=None, var=None,
     rk_col = f"ranking_{target.lower()}"
     if col not in MASTER_FIELDS:
         raise ValueError(f"主表无列 {col}，请先扩展 MASTER_FIELDS")
-    rows = _read_csv(paths()["master_csv"], MASTER_FIELDS)
+    rows = _read_master_for_update()
     idx = next((i for i, r in enumerate(rows) if r["tag"] == tag), None)
     if idx is None:
         new_row = {c: "" for c in MASTER_FIELDS}
@@ -530,7 +589,7 @@ _OBJ_COLS = ["obj_n", "obj_sum", "obj_sum2", "obj_max",
 def save_obj_stats(tag, fit, source="seq"):
     """把 BetaFit 的充分统计量写入主表（不写原始样本，符合“不存全数据”）。"""
     d = fit.stats_dict()
-    rows = _read_csv(paths()["master_csv"], MASTER_FIELDS)
+    rows = _read_master_for_update()
     idx = next((i for i, r in enumerate(rows) if r["tag"] == tag), None)
     if idx is None:
         return None
@@ -565,12 +624,13 @@ def 确保乘积口径():
     return 重建乘积口径()
 
 
+@写锁()
 def 重建乘积口径():
     """仅在生产暂停时调用；备份旧主表，按当前靶标重建乘积与统计，保留历史预测。"""
     import 小肽序贯采样 as 序贯采样
     from 小肽统计 import BetaFit
     路径 = paths(ensure=True)
-    记录 = _read_csv(路径["master_csv"], MASTER_FIELDS)
+    记录 = _read_master_for_update()
     if not 记录:
         raise RuntimeError("主表为空或不可读，拒绝重建乘积口径")
     备份目录 = os.path.join(路径["root"], "runs", "目标切换_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
@@ -1007,6 +1067,12 @@ def initialize_four_target_campaign(archive_root=LEGACY_DB_ROOT, dry_run=False):
     p = paths()
     if os.path.isfile(p["master_csv"]):
         return {"initialized": False, "reason": "新库已初始化", "root": db_root()}
+    # NFS 缓存延迟可能让 os.path.isfile 误判"主表不存在"（刚被另一节点os.replace替换）。若注册表已存在且非空，说明本库已在生产，绝不能用旧库归档覆盖主表——2026-11-30实测此竞态把 2757 行主表清成 118 行。
+    seqreg_path = os.path.join(p["root"], "sequences.csv")
+    if os.path.isfile(seqreg_path) and os.path.getsize(seqreg_path) > 0:
+        existing = _read_csv(seqreg_path, SEQREG_FIELDS)
+        if len(existing) > 0:
+            return {"initialized": False, "reason": "注册表已存在（NFS延迟疑云），拒绝用旧库覆盖", "root": db_root()}
     registry = _read_csv(os.path.join(archive_root, "sequences.csv"), SEQREG_FIELDS)
     if not registry:
         raise RuntimeError(f"旧库注册表不可读或为空：{archive_root}/sequences.csv")

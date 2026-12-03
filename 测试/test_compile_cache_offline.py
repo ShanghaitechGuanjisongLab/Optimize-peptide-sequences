@@ -37,7 +37,8 @@ class CompileCacheOfflineTest(unittest.TestCase):
                 "    if key.startswith(('JAX', 'XLA', 'TF_FORCE', 'PEPOPT_COMPILE')):\n"
                 "        print('FAKE_AF3_ENV', key, os.environ[key])\n")
             job = root / "input.json"
-            job.write_text(json.dumps({"sequences": []}))
+            name = "sample_target_s2"
+            job.write_text(json.dumps({"name": name, "modelSeeds": [2], "sequences": []}))
             other_output = root / "out" / "other_active_20261110_120000"
             other_output.mkdir(parents=True)
             (other_output / "still_running").write_text("active")
@@ -74,11 +75,14 @@ class CompileCacheOfflineTest(unittest.TestCase):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             tdir = mod.gen_task(str(job), env, str(root / "hq"))
+            self.assertEqual(Path(tdir).name, name)
+            self.assertTrue((Path(tdir) / f"{name}.json").is_file())
             self.assertTrue((Path(tdir) / "_编译缓存快照.py").is_file())
             self.assertTrue((Path(tdir) / "_msa缓存快照.py").is_file())
             launcher = (Path(tdir) / "_启动器.sh").read_text()
             self.assertIn("_编译缓存快照.py", launcher)
             self.assertIn("_msa缓存快照.py", launcher)
+            self.assertIn(f"*{name}*", launcher)
             self.assertNotIn(str(ROOT / "af3适配" / "编译缓存.py"), launcher)
 
             env.update(TASKCTL_GPU_COMPUTE_CAP="8.0", TASKCTL_GPU_MEMORY_COMPROMISED="0", TF_FORCE_UNIFIED_MEMORY="true", XLA_CLIENT_MEM_FRACTION="3.2", AF3_FLASH_ATTN="xla", AF3_NEED_XLA_7X_FLAG="1", PEPOPT_COMPILE_CACHE=str(root / "ampere-cache"))

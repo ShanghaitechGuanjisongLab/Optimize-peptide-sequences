@@ -259,96 +259,76 @@ class HqQueueRefiller:
 def run_af3_cycle_hq(bundle_dir, out_dir=None, priority=0):
     """把 bundle 里每个 JSON 提交为独立 HQ 任务，等待全部终态。
 
-    priority 越大越先运行；提交、查询或补队列失败立即抛错，已提交任务仍由 HQ 管理。
-    不自动直跑、不重复提交；任务内 MSA 经磁盘缓存复用。"""
-    names = sorted(f for f in os.listdir(bundle_dir)
-                   if f.endswith(".json") and not f.startswith(("_", ".")))
-    def job_priority(filename):
-        return (priority.get(os.path.splitext(filename)[0], 0)
-                if isinstance(priority, dict) else priority)
-
-    names.sort(key=lambda filename: -job_priority(filename))
-    if not names:
+    priority 越大越先运行；提交、查询或补队列失败立即抛错，已提交任务仍由 HQ 管理。不自动直跑、不重复提交；任务内 MSA 经磁盘缓存复用。"""
+    filenames = sorted(filename for filename in os.listdir(bundle_dir)
+                       if filename.endswith(".json") and not filename.startswith(("_", ".")))
+    if not filenames:
         print("  ⚠️ bundle 内无 JSON，跳过", flush=True)
         return 0
     mod = load_hq_adapter()
+    task_files = {}
+    for filename in filenames:
+        path = os.path.join(bundle_dir, filename)
+        task_files.setdefault(mod.prediction_name(path), path)
+
+    def job_priority(task_name):
+        return priority.get(task_name, 0) if isinstance(priority, dict) else priority
 
     env = build_runner_env(bundle_dir, out_dir)
     env["AF3_GPUS_PER_JOB"] = "1"             # 每任务独占 1 个 GPU 槽
     task_root = os.path.join(os.path.abspath(bundle_dir), "_hq_tasks")
     os.makedirs(task_root, exist_ok=True)
 
-    ids, adopted = [], []
+    waiting_names, adopted = [], []
     # 接管而非重提：编排进程被 restart-service 重启后，它上次提交的任务往往**仍在
     # HQ 队列里跑**（worker 不随编排进程生死）。只查磁盘 summary 会把这些在途任务
     # 误判为遗留并重新提交 → 同一个预测算两遍（单卡下等于翻倍工时）。
-    active = {job["name"]: job["id"] for job in mod.queue_jobs()
+    active = {job["name"] for job in mod.queue_jobs()
               if (job.get("task_stats") or {}).get("running")
               or (job.get("task_stats") or {}).get("waiting")}
-    for n in names:
-        stem = os.path.splitext(n)[0]
-        if active.get(stem) is not None:
-            ids.append(active[stem])         # 直接等它跑完，不重复提交
-            adopted.append(stem)
-            continue
-        try:
-            ids.append(mod.submit(os.path.join(bundle_dir, n), env, task_root,
-                                  priority=job_priority(n)))
-        except Exception as error:
-            raise RuntimeError(f"AF3 提交失败 {n}：{error}；已提交任务 {ids} 仍由 HQ 管理") from error
-    if not ids:
-        raise RuntimeError("没有可等待的 HQ 任务")
-    print(f"  🚀 已提交 {len(ids) - len(adopted)}/{len(names)} 个 AF3 任务到任务中间层"
-          f"（可随时 add/cancel）：{ids}"
+    for task_name in sorted(task_files, key=lambda name: -job_priority(name)):
+        if task_name in active:
+            adopted.append(task_name)
+        else:
+            path = task_files[task_name]
+            try:
+                mod.submit(path, env, task_root, priority=job_priority(task_name), name=task_name)
+            except Exception as error:
+                raise RuntimeError(f"AF3 提交失败 {path}：{error}；已提交任务 {waiting_names} 仍由 HQ 管理") from error
+        waiting_names.append(task_name)
+    print(f"  🚀 已提交 {len(waiting_names) - len(adopted)}/{len(task_files)} 个 AF3 任务到任务中间层"
+          f"（可随时 add/cancel）：{waiting_names}"
           + (f"\n     ♻️ 其中 {len(adopted)} 个为接管重启前仍在队列的任务，未重复提交"
              if adopted else ""), flush=True)
-    id2stem = dict(zip(ids, (os.path.splitext(n)[0] for n in names)))
-    stem2file = {os.path.splitext(n)[0]: n for n in names}
     for attempt in range(4):
         try:
-            mod.wait(ids, on_poll=_HQ_REFILL)
+            mod.wait(waiting_names, on_poll=_HQ_REFILL)
             break
         except mod.任务丢失 as error:
             # HQ 账本重置（server 重启）：按名接管新队列里的同名任务，
             # 真丢失的按需重提（普通预测已有 summary 则跳过，补采种子必须重跑）。
-            if attempt == 3:
+            missing = set(error.missing)
+            if attempt == 3 or missing - task_files.keys():
                 raise
-            lost_stems = [id2stem[编号] for 编号 in error.missing if 编号 in id2stem]
-            print(f"  ⚠️ HQ 账本重置，丢失任务 {error.missing}；按名接管/重提：{lost_stems}", flush=True)
-            active = {job["name"]: job["id"] for job in mod.queue_jobs()
+            print(f"  ⚠️ HQ 账本缺少任务 {error.missing}；按名接管或重提", flush=True)
+            active = {job["name"] for job in mod.queue_jobs()
                       if (job.get("task_stats") or {}).get("running")
-                      or (job.get("task_stats") or {}).get("waiting")}
+                      or (job.get("task_stats") or {}).get("waiting")
+                      or (job.get("task_stats") or {}).get("finished")}
             rebuilt = []
-            for 编号 in ids:
-                stem = id2stem.get(编号)
-                if 编号 not in error.missing:
-                    rebuilt.append(编号)
+            for task_name in waiting_names:
+                if task_name not in missing or task_name in active:
+                    rebuilt.append(task_name)
                     continue
-                if stem in active:
-                    rebuilt.append(active[stem])
+                parsed = db.split_job_name(task_name)
+                if parsed and db.find_summary(db.canonical_dir(*parsed)):
                     continue
-                if stem and not re.search(r"_s\d+$", stem):
-                    tag, _, target = stem.rpartition("_")
-                    if db.find_summary(db.canonical_dir(tag, target.upper())):
-                        continue  # 结果已在盘上，无需重跑
-                if stem not in stem2file:
-                    # resolve_ids 把陈旧状态的错误 gpu_ids 注入等待集时，id2stem 里查不到名字。不要 raise 致守护退出：按 MSA 状态里该号的请求名尝试接管；仍无法定位才跳过（下一轮 drain_backlog 会按需重建）。
-                    import MSA预处理 as pipeline
-                    候选名 = next((r.get("name") for s in pipeline._read_states()
-                                 for r in s.get("gpu_pending") or []
-                                 if 编号 in (s.get("gpu_ids") or [])), None)
-                    if 候选名 and 候选名 in active:
-                        rebuilt.append(active[候选名])
-                        print(f"     ♻️ 号 {编号} 撞账本，按请求名 {候选名} 接管", flush=True)
-                    continue
-                new_id = mod.submit(os.path.join(bundle_dir, stem2file[stem]),
-                                    env, task_root,
-                                    priority=job_priority(stem2file[stem]))
-                id2stem[new_id] = stem
-                rebuilt.append(new_id)
+                mod.submit(task_files[task_name], env, task_root,
+                           priority=job_priority(task_name), name=task_name)
+                rebuilt.append(task_name)
             if not rebuilt:
                 break  # 丢失的任务全部已有结果
-            ids = rebuilt
+            waiting_names = rebuilt
     print("  ✅ 本周期全部 AF3 任务已到终态", flush=True)
     return 0
 
@@ -425,7 +405,7 @@ def make_resample_fn(deadline):
             fixed[tag] = fixed_factors
         if not plan:
             return {}
-        seed = int(time.time()) % 100000 + 2   # 新 seed（初跑 seed=1）；时间戳保证不与历史重复
+        seed = db.reserve_resample_seed()
         res_root = os.path.join(db.results_dir(), RESAMPLE_ROOT)
         bundle = os.path.join(res_root, RESAMPLE_BUNDLE)
         out_root = os.path.join(bundle, "out")

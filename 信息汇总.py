@@ -34,9 +34,17 @@ def 表格文本(表头, 数据行, 空提示):
     return "\n".join("  ".join(值 + " " * (列宽[列] - 显示宽度(值)) for 列, 值 in enumerate(行)).rstrip() for 行 in 表格)
 
 
+def 实测样本数(标签, 行):
+    """实际结果可配对数与历史累计数的较大值；不依赖爬山或统计是否完成。"""
+    历史数 = int(行["obj_n"]) if 行.get("obj_n") is not None else 0
+    逐靶标数 = [len(排名.db.extract_sample_iptms(排名.db.canonical_dir(标签, 靶标), 靶标)) for 靶标 in 排名.TARGETS]
+    可配对数 = min((数量 for 数量 in 逐靶标数 if 数量 > 0), default=0)
+    return max(历史数, 可配对数) or None
+
+
 def 读取前五():
     记录 = 排名.读取排名()
-    前五 = [{"排名": 编号, "标签": 标签, "序列": 行.get("peptide") or "", "分量": dict(zip(排名.TARGETS, 分量)), "乘积": 乘积, "样本数": int(行["obj_n"]) if 行.get("obj_n") is not None else None} for 编号, (乘积, 标签, 行, 分量) in enumerate(记录[:5], 1)]
+    前五 = [{"排名": 编号, "标签": 标签, "序列": 行.get("peptide") or "", "分量": dict(zip(排名.TARGETS, 分量)), "乘积": 乘积, "样本数": 实测样本数(标签, 行)} for 编号, (乘积, 标签, 行, 分量) in enumerate(记录[:5], 1)]
     return {"数据库": 排名.db.db_root(), "启用靶标": list(排名.TARGETS), "齐全记录数": len(记录), "记录": 前五}
 
 
@@ -203,7 +211,11 @@ def 生成汇总(查询HQ=None, 查询Slurm=None, 查询排名=None, 同步=None
 def 格式化汇总(汇总):
     文本 = ["查询时间：" + 汇总["查询时间"]]
     if 汇总.get("同步") is not None:
-        文本.append("同步：新增基础结果 {新增基础结果} 条；补齐统计 {补齐统计} 条".format(**汇总["同步"]))
+        同步结果 = 汇总["同步"]
+        if isinstance(同步结果, tuple):
+            文本.append(f"同步：新增基础结果 {同步结果[0]} 条")
+        else:
+            文本.append("同步：新增基础结果 {新增基础结果} 条；补齐统计 {补齐统计} 条".format(**同步结果))
     elif "同步" in 汇总["错误"]:
         文本.append("同步失败：" + 汇总["错误"]["同步"])
     文本.extend(["", "一、当前前五"])
@@ -240,13 +252,18 @@ def 格式化汇总(汇总):
     return "\n".join(文本)
 
 
+def 只收割不整理(exclude_jobs=None):
+    """信息汇总专用：只收割基础结果入库，不触发 2^k 整理/补采。整理（consolidation_pass 的 β 拟合逐条计算）是编排主循环的职责，显示脚本不应阻塞在 2759 条记录的尾概率计算上。"""
+    return 排名.db.harvest_results(exclude_jobs=exclude_jobs)
+
+
 def 主程序():
     解析器 = argparse.ArgumentParser(description=__doc__)
     解析器.add_argument("--状态目录", type=Path, help="HQ 共享状态目录")
     解析器.add_argument("--json", dest="机器可读", action="store_true", help="输出结构化汇总")
     解析器.add_argument("--仅查询", action="store_true", help="跳过数据库同步，仅读取当前快照")
     参数 = 解析器.parse_args()
-    同步 = None if 参数.仅查询 else __import__("小肽序贯采样").同步缺失统计
+    同步 = None if 参数.仅查询 else 只收割不整理
     汇总 = 生成汇总(查询HQ=lambda *查询参数: HQ队列.查询HQ(*查询参数, 状态目录=参数.状态目录), 同步=同步)
     print(json.dumps(汇总, ensure_ascii=False, indent=2) if 参数.机器可读 else 格式化汇总(汇总))
     return 1 if 汇总["错误"] else 0

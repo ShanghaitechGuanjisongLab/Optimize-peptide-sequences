@@ -1,4 +1,9 @@
-"""用小肽 CPU MSA 任务为 GPU 推理准备共享缓存；不加载模型、不申请 GPU。"""
+"""用小肽 CPU MSA 任务为 GPU 推理准备共享缓存；不加载模型、不申请 GPU。
+
+**名字驱动版本**：以「可变序列+靶标+随机种子」为唯一标识符（任务名），
+不再依赖 HQ 任务号（server 重置后任务号从 1 重排，撞号即崩溃）。
+状态文件只存业务键（名字），查询时按名字匹配当前任务号。
+"""
 
 import argparse
 import hashlib
@@ -10,6 +15,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -48,7 +54,6 @@ def prepare(sequence, work_dir, cpus):
     env["PATH"] = str(Path(python).parent) + ":" + env.get("PATH", "")
     code_dir = os.environ.get("AF3_CODE_DIR", "/public_bme2/Share200T/管吉松/AlphaFold3")
     db_dir = os.environ.get("AF3_DB_DIR", "/public_bme2/Share200T/管吉松/databases/alphafold3")
-    # 官方数据管线并行跑 4 个蛋白数据库；分摊线程，避免 N 核预约变成 4N 线程。
     search_cpus = max(1, int(cpus) // 4)
     command = [python, code_dir + "/run_alphafold.py",
                "--json_path=" + str(source), "--output_dir=" + str(work / "out"),
@@ -69,7 +74,7 @@ def prepare(sequence, work_dir, cpus):
 
 
 def _state_root():
-    root = Path(os.environ.get("TASKCTL_STATE", os.environ.get("PEPOPT_DB_ROOT", HERE.parent.parent / "任务中间层" / "运行状态"))) / "msa_pipeline"
+    root = _taskctl_state() / "msa_pipeline"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -94,7 +99,6 @@ def write_state(sequence, state):
 
 
 def _read_states():
-    """读全部序列状态；容忍共享盘跨节点瞬时不一致（文件刚被另一节点原子替换），本轮跳过下轮再读。"""
     states = []
     for path in _state_root().glob("*.json"):
         try:
@@ -104,8 +108,13 @@ def _read_states():
     return states
 
 
+def _taskctl_state():
+    middleware = Path(os.environ.get("TASKCTL_HOME", HERE.parent.parent / "任务中间层"))
+    return Path(os.environ.get("TASKCTL_STATE", middleware / "运行状态"))
+
+
 def hq(*arguments, output="json"):
-    root = Path(os.environ.get("TASKCTL_STATE", HERE.parent.parent / "任务中间层" / "运行状态"))
+    root = _taskctl_state()
     middleware = Path(os.environ.get("TASKCTL_HOME", HERE.parent.parent / "任务中间层"))
     env = dict(os.environ, HQ_SERVER_DIR=str(root / "server"))
     env["LD_LIBRARY_PATH"] = "/public_bme2/Share200T/管吉松/envs/af3/lib:" + env.get("LD_LIBRARY_PATH", "")
@@ -115,8 +124,127 @@ def hq(*arguments, output="json"):
     return result.stdout if output != "json" else json.loads(result.stdout or "null")
 
 
+def 名字到任务(名字列表=None):
+    """按名称查 HQ 任务，返回名称到当前任务快照的映射。"""
+    jobs = hq("job", "list", "--all")
+    if not isinstance(jobs, list):
+        raise ValueError("HQ 队列返回格式异常")
+    集合 = set(名字列表) if 名字列表 is not None else None
+    return {j.get("name"): j for j in jobs if j.get("name") and (集合 is None or j.get("name") in 集合)}
+
+
+def reprioritize_waiting():
+    """按全库缺口重提仍在纯等待的 GPU 任务；任务名始终不变。
+    同名重提交给 HQ 队列去重，取消只使用本次查询得到的当前任务号。"""
+    import af3任务 as adapter
+    states = _read_states()
+    replacements = {}
+    for state in states:
+        sequence = state.get("sequence")
+        pending = state.get("gpu_pending") or []
+        if not sequence or not pending:
+            continue
+        _, priorities = 各靶标优先级(sequence)
+        if not state.get("submitted_names"):
+            changed = False
+            for request in pending:
+                target = next((t for t in priorities if (request.get("name") or "").endswith("_" + t.lower())), None)
+                if target is not None and priorities[target] > int(request.get("priority", 0)):
+                    request["priority"] = priorities[target]
+                    changed = True
+            if changed:
+                write_state(sequence, state)
+            continue
+        if len(pending) != len(state["submitted_names"]) or needed(sequence):
+            continue
+        名称列表 = state["submitted_names"]
+        任务索引 = 名字到任务(名称列表)
+        已处理 = set()
+        for 名称 in 名称列表:
+            if 名称 in 已处理:
+                continue
+            任务 = 任务索引.get(名称)
+            if 任务 is None:
+                continue  # 当前账本里没有同名任务，交给 requeue_lost 处理，不猜任务号
+            stats = 任务.get("task_stats") or {}
+            if not stats.get("waiting") or any(stats.get(key) for key in ("running", "finished", "failed", "canceled", "aborted")):
+                continue  # 只纠正纯等待任务，绝不碰运行中/已终态
+            request = next((r for r in pending if r.get("name") == 名称), None)
+            if request is None:
+                continue
+            target = next((t for t in priorities if 名称.endswith("_" + t.lower())), None)
+            want = priorities.get(target, 0) if target is not None else 0
+            if want <= int(request.get("priority", 0)):
+                continue
+            adapter.submit(request["json_path"], request["env"], request["task_root"], priority=want, gpus=request.get("gpus", 1), cpus=1, name=名称, allow_msa=False)
+            request["priority"] = want
+            write_state(sequence, state)
+            旧号 = 任务["id"]
+            for attempt in range(5):
+                try:
+                    hq("job", "cancel", str(旧号), output="quiet")
+                    break
+                except (RuntimeError, OSError):
+                    if attempt == 4:
+                        raise RuntimeError(f"同名任务 {名称} 已重新提交，但旧任务 {旧号} 取消失败，请手动取消以免重复计算")
+                    time.sleep(1)
+            已处理.add(名称)
+            replacements[名称] = 名称
+            print(f"GPU 任务 {名称} 已重新提交优先级 {want}，旧 HQ 号 {旧号} 已取消", flush=True)
+    return replacements
+
+
+def requeue_lost(任务索引=None, states=None):
+    """将当前 HQ 快照中缺失的 GPU 请求退回待放行状态。"""
+    sys.path.insert(0, str(HERE.parent))
+    import 小肽数据库 as database
+    任务索引 = 名字到任务() if 任务索引 is None else 任务索引
+    states = _read_states() if states is None else states
+    rows = None
+    released = 0
+    for state in states:
+        submitted = state.get("submitted_names") or []
+        sequence = state.get("sequence")
+        missing = set(submitted) - 任务索引.keys()
+        if not sequence or not missing:
+            continue
+        if rows is None:
+            rows = database.load_database()
+        tag, priorities = 各靶标优先级(sequence)
+        pending = []
+        for request in state.get("gpu_pending") or []:
+            name = request["name"]
+            if name not in missing:
+                pending.append(request)
+                continue
+            if not os.path.isfile(request["json_path"]):
+                continue
+            if re.search(r"_s\d+$", name):
+                pending.append(request)
+                continue
+            target = next((t for t in database.PRODUCT_TARGETS if name.endswith("_" + t.lower())), None)
+            if target is not None:
+                value = (rows.get(tag) or {}).get(f"iptm_{target.lower()}")
+                if (value is not None and math.isfinite(value)) or database.find_summary(database.canonical_dir(tag, target)):
+                    continue
+                request = dict(request, priority=priorities[target])
+            pending.append(request)
+        if read_state(sequence) != state:
+            continue
+        state["gpu_pending"] = pending
+        state["submitted_names"] = [name for name in submitted if name not in missing]
+        write_state(sequence, state)
+        released += 1
+        恢复数 = sum(request["name"] in missing for request in pending)
+        print(f"序列 {tag} 的 HQ 任务已丢失，待重新放行 {恢复数} 个 GPU 请求", flush=True)
+    return released
+
+
+def _msa_name(sequence):
+    return "msa_" + hashlib.sha1(sequence.encode()).hexdigest()[:12]
+
+
 def free_cpu_capacity():
-    """返回在线 GPU worker 的剩余整核数；仅 GPU 空闲 worker 留 1 核给推理。"""
     workers = hq("worker", "list")
     jobs = hq("job", "list")
     active = [job["id"] for job in jobs if (job.get("task_stats") or {}).get("running")]
@@ -152,44 +280,27 @@ def submit_msa(sequence, task_root, priority=0):
     state = read_state(sequence)
     if not needed(sequence):
         return None
-    job_id = state.get("msa_job")
-    if job_id is not None:
-        # 陈旧号盲信是 10 连崩根因：server 重置后旧号消失/撞新任务，
-        # 必须核实号在队且名字匹配才复用，否则清掉重提。
-        try:
-            详情 = hq("job", "info", str(job_id))
-            信息 = (详情[0].get("info", 详情[0]) if 详情 else {})
-            stats = 信息.get("task_stats") or {}
-            名字 = 信息.get("name")
-            if 信息.get("id") == int(job_id) and (名字 is None or 名字 == _msa_name(sequence)) and not any(stats.get(k) for k in ("failed", "canceled", "aborted")):
-                return int(job_id)
-        except (RuntimeError, OSError, ValueError, IndexError):
-            pass  # 号不存在/查询异常：视为丢失重提
-        state["msa_job"] = None
-        write_state(sequence, state)
-    if state.get("gpu_ids"):
-        raise RuntimeError("小肽 MSA 已放行 GPU，不应重复提交预处理")
-    # 数据管线固定并行 4 个数据库搜索，至少预约 4 核；容量不足时宁可排队也不超订
+    name = _msa_name(sequence)
+    existing = 名字到任务([name]).get(name)
+    if existing is not None:
+        stats = existing.get("task_stats") or {}
+        if not any(stats.get(k) for k in ("failed", "canceled", "aborted")):
+            state["msa_name"] = name
+            write_state(sequence, state)
+            return name
     cpus = max(4, msa_cpu_count())
     directory = _state_root() / (hashlib.sha1(sequence.encode()).hexdigest()[:20] + "_work")
     command = [sys.executable, str(HERE / "MSA预处理.py"), "run", "--sequence", sequence, "--work-dir", str(directory), "--cpus", str(cpus)]
-    name = "msa_" + hashlib.sha1(sequence.encode()).hexdigest()[:12]
     logs = _state_root() / "logs"
     logs.mkdir(exist_ok=True)
     result = hq("submit", "--name", name, "--cpus", str(cpus), "--priority", str(max(1000, int(priority) + 1000)), "--stdout", str(logs / "%{JOB_ID}.stdout"), "--stderr", str(logs / "%{JOB_ID}.stderr"), "--", *command, output="quiet")
-    job_id = int(result.strip())
-    state.update({"sequence": sequence, "msa_job": job_id, "cpus": cpus})
+    state.update({"sequence": sequence, "msa_name": name, "cpus": cpus})
     write_state(sequence, state)
-    print(f"MSA 任务 {job_id}：{cpus} CPU；GPU 等待 MSA 完成", flush=True)
-    return job_id
-
-
-def _msa_name(sequence):
-    return "msa_" + hashlib.sha1(sequence.encode()).hexdigest()[:12]
+    print(f"MSA 任务 {name}（HQ {result.strip()}）：{cpus} CPU；GPU 等待 MSA 完成", flush=True)
+    return name
 
 
 def 各靶标优先级(sequence, fresh=False):
-    """与补采队列同口径：全新探索候选=0；已登记缺分靶标=20+全库缺口；已有分=0。"""
     sys.path.insert(0, str(HERE.parent))
     import 小肽数据库 as database
     import 小肽优化_节点内 as node
@@ -207,13 +318,9 @@ def 各靶标优先级(sequence, fresh=False):
 
 
 def bind_prefetch_gpu(sequence, fresh=False):
-    """给预取小肽绑定同序列各靶标的真实 GPU 请求，避免 MSA 完成后成为孤儿。
-
-    fresh=True 表示刚从穷举队列抽出的全新探索候选，与 refill 同口径用 0 优先级；
-    否则为已登记缺分补全，用 20+全库缺口，且已有分靶标不重复预测。"""
     state = read_state(sequence)
-    if state.get("gpu_pending") or state.get("gpu_ids"):
-        return bool(state.get("gpu_pending") or state.get("gpu_ids"))
+    if state.get("gpu_pending") or state.get("submitted_names"):
+        return bool(state.get("gpu_pending") or state.get("submitted_names"))
     sys.path.insert(0, str(HERE.parent))
     import 小肽数据库 as database
     import 小肽优化_节点内 as node
@@ -227,7 +334,7 @@ def bind_prefetch_gpu(sequence, fresh=False):
     submit_msa(sequence, str(_state_root() / "gpu_tasks"), max(priorities.values(), default=0))
     for target in database.PRODUCT_TARGETS:
         if not fresh and priorities[target] <= 0:
-            continue  # 已有分的靶标不重复预测（fresh 全 0 但仍需首评）
+            continue
         name = f"{tag}_{target.lower()}"
         path = directory / f"{name}.json"
         if path.is_file():
@@ -236,45 +343,40 @@ def bind_prefetch_gpu(sequence, fresh=False):
 
 
 def ensure_prefetch(jobs=None, picker=None):
-    """MSA 就绪、GPU 未启动的后备小肽数 = 在线节点数 × 2。
-    2 倍的目的：即使所有节点都在算 MSA，队列里也始终有下一条可放行，不空等。"""
     jobs = hq("job", "list", "--all") if jobs is None else jobs
     在线 = [worker for worker in hq("worker", "list") if worker.get("ended") is None]
     目标水位 = len({worker.get("configuration", {}).get("hostname") for worker in 在线}) * 2
     states = _read_states()
-    索引 = {job["id"]: job for job in jobs}
-    # 任务名 → 是否已提交（运行/等待）；名字以序列为键聚合，用于“全部已提交不占名额”判定
-    已提交任务名 = {job.get("name") for job in jobs
-                if (job.get("task_stats") or {}).get("running") or (job.get("task_stats") or {}).get("waiting")}
+    账本 = {job["name"]: job for job in jobs if job.get("name")}
+    已提交任务名 = {job["name"] for job in jobs if job.get("name") and any(
+        (job.get("task_stats") or {}).get(key) for key in ("waiting", "running", "finished")
+    )}
+
+    def 未提交请求(state):
+        已提交 = 已提交任务名.union(state.get("submitted_names") or ())
+        return [request for request in state.get("gpu_pending") or () if request["name"] not in 已提交]
 
     def 占名额(state, msa在途=False):
-        """只有“MSA 在途/就绪且 GPU 尚未提交”才占水位：全部 GPU 请求已提交（完成或在跑）的序列一律不占名额，让预取继续补新序列。
-        pending 为空时：MSA 在途的序列仍占名额（GPU 请求尚未生成，谈不上已提交）。"""
-        pending = state.get("gpu_pending") or []
-        if not pending:
-            return msa在途
-        return any(r.get("name") not in 已提交任务名 for r in pending)
+        if state.get("gpu_pending") or state.get("submitted_names"):
+            return bool(未提交请求(state))
+        return msa在途
 
-    可供应 = []
+    可供应 = {}
     for state in states:
         sequence = state.get("sequence")
-        if not sequence or state.get("gpu_ids"):
+        if not sequence:
             continue
-        job_id = state.get("msa_job")
-        if job_id is not None:
-            job = 索引.get(job_id)
-            if job is not None and job.get("name") and job["name"] != _msa_name(sequence):
-                job = None  # 日志重置后旧号可能撞到新任务，不得误认
-            stats = (job or {}).get("task_stats") or {}
-            if any(stats.get(key) for key in ("failed", "canceled", "aborted")):
-                continue  # 已取消/失败的旧任务不永久占用预取水位
-            if stats.get("running") or stats.get("waiting"):
-                if bind_prefetch_gpu(sequence) and 占名额(read_state(sequence), msa在途=True):
-                    可供应.append(state)
-                continue
+        job = 账本.get(state.get("msa_name"))
+        stats = (job or {}).get("task_stats") or {}
+        if any(stats.get(key) for key in ("failed", "canceled", "aborted")):
+            continue
+        if stats.get("running") or stats.get("waiting"):
+            if bind_prefetch_gpu(sequence) and 占名额(read_state(sequence), msa在途=True):
+                可供应[sequence] = state
+            continue
         if not needed(sequence):
             if bind_prefetch_gpu(sequence) and 占名额(read_state(sequence)):
-                可供应.append(state)
+                可供应[sequence] = state
     sys.path.insert(0, str(HERE.parent))
     import 小肽数据库 as database
     import 小肽优化_无限 as search
@@ -282,325 +384,130 @@ def ensure_prefetch(jobs=None, picker=None):
     rows = database.load_database()
     for tag, entry in database.load_sequence_registry().items():
         peptide_sequence = entry.get("peptide")
-        if not peptide_sequence or needed(peptide_sequence):
+        if not peptide_sequence or peptide_sequence in 可供应 or needed(peptide_sequence):
             continue
         row = rows.get(tag) or {}
         if any(row.get(f"iptm_{target.lower()}") is not None for target in database.PRODUCT_TARGETS):
             continue
         if bind_prefetch_gpu(peptide_sequence) and 占名额(read_state(peptide_sequence)):
-            可供应.append({"sequence": peptide_sequence, "ready": True})
-    # 休眠恢复：已抽取但 MSA 丢失/失败的小肽，按水位逐条重提，不得一次性洪水
+            可供应[peptide_sequence] = {"sequence": peptide_sequence, "ready": True}
     for state in states:
         if len(可供应) >= 目标水位:
             break
         seq = state.get("sequence")
-        if not seq or state.get("gpu_ids") or state.get("msa_job") is not None or not needed(seq):
+        if (not seq or seq in 可供应 or state.get("msa_name") in 账本
+                or not 占名额(state, msa在途=True) or not needed(seq)):
             continue
-        if state.get("gpu_pending") and os.path.isfile(state["gpu_pending"][0]["json_path"]):
-            _, priorities = 各靶标优先级(seq)
-            submit_msa(seq, str(_state_root()), max(priorities.values(), default=0))
-        else:
-            bind_prefetch_gpu(seq)  # 请求已清理（陈旧MSA号休眠时清空）：按序列状态重建
-        可供应.append(read_state(seq))
+        if state.get("gpu_pending"):
+            priorities = [request["priority"] for request in 未提交请求(state) if os.path.isfile(request["json_path"])]
+            if not priorities or not submit_msa(seq, str(_state_root()), max(priorities)):
+                continue
+        elif not bind_prefetch_gpu(seq):
+            continue
+        可供应[seq] = read_state(seq)
         print(f"按水位恢复待算小肽 MSA：{seq[:16]}…", flush=True)
     if len(可供应) >= 目标水位:
-        return 可供应[0] if 可供应 else None
+        return next(iter(可供应.values()), None)
     for peptide_sequence in (picker(目标水位 - len(可供应)) if picker is not None else search.sweep_pick(search.PRODUCT_TARGETS, 目标水位 - len(可供应))):
-        if peptide_sequence[len(search.FIXED_A):] in 已登记:
+        if peptide_sequence in 可供应 or peptide_sequence[len(search.FIXED_A):] in 已登记:
             continue
         _, priorities = 各靶标优先级(peptide_sequence, fresh=True)
-        job_id = submit_msa(peptide_sequence, str(_state_root()), max(priorities.values(), default=0))
+        msa_name = submit_msa(peptide_sequence, str(_state_root()), max(priorities.values(), default=0))
         bind_prefetch_gpu(peptide_sequence, fresh=True)
-        print(f"预取下一条新小肽 MSA：{job_id}；GPU 请求已绑定，等待 MSA 完成", flush=True)
-        可供应.append(read_state(peptide_sequence))
+        print(f"预取下一条新小肽 MSA：{msa_name}；GPU 请求已绑定，等待 MSA 完成", flush=True)
+        可供应[peptide_sequence] = read_state(peptide_sequence)
         if len(可供应) >= 目标水位:
             break
-    return 可供应[0] if 可供应 else None
+    return next(iter(可供应.values()), None)
 
 
-def advance_pending(only_ids=None):
-    """CPU MSA 完成后提交真实 GPU 任务；缓存就绪即视为 MSA 成功，不依赖旧 HQ 日志。"""
+def advance_pending(waiting_names=None):
+    """放行缓存已就绪的 GPU 请求，返回本轮放行的名称。"""
     import af3任务 as adapter
-    replacements = {}
+    released = []
     states = _read_states()
-    # 账本重置后陈旧 gpu_ids 会撞到别人的新任务号（字典映射只比编号不比名字曾致 resolve_ids 把陈旧状态误判为“已放行”→wait 死等别人的号→10连崩→80G作业连带终止，2026-11-29）。先按“号在队且名字匹配本序列请求”核验，撞号的整段作废：清 gpu_ids，msa_job 置休眠，请求留给 ensure_prefetch 重建。
-    现役 = {}
-    try:
-        现役 = {(j.get("info", j)).get("id"): (j.get("info", j)).get("name") for j in hq("job", "list", "--all")}
-    except (RuntimeError, OSError, ValueError):
-        现役 = None  # 查询失败时跳过核验，交给既有容错路径
-    if 现役 is not None:
-        for state in states:
-            sequence = state.get("sequence")
-            ids = state.get("gpu_ids")
-            if not sequence or not ids:
-                continue
-            请求名 = {r.get("name") for r in state.get("gpu_pending") or []}
-            if any(编号 in 现役 and 现役[编号] in 请求名 for 编号 in ids):
-                continue
-            state["gpu_ids"] = []
-            if state.get("msa_job") is not None and needed(sequence):
-                state["msa_job"] = None
-            state["gpu_pending"] = []
-            write_state(sequence, state)
-            print(f"序列 {sequence[:16]}… 的 GPU 号撞账本作废，已置待重建", flush=True)
-    _活动名缓存 = {}
-    _评分缓存 = {}
-
-    def 活动任务名():
-        if "map" not in _活动名缓存:
-            try:
-                _活动名缓存["map"] = {j.get("name"): j["id"] for j in hq("job", "list")
-                                     if (j.get("task_stats") or {}).get("running") or (j.get("task_stats") or {}).get("waiting")}
-            except (RuntimeError, OSError, ValueError):
-                _活动名缓存["map"] = {}  # 查询失败退化为仅按名去重，不阻断放行
-        return _活动名缓存["map"]
-
-    def 靶标已有分(sequence, name):
-        if re.search(r"_s\d+$", name or ""):
-            return False  # 补采种子是有意重跑
-        sys.path.insert(0, str(HERE.parent))
-        import 小肽数据库 as database
-        import 小肽优化_无限 as search
-        if "rows" not in _评分缓存:
-            _评分缓存["rows"] = database.load_database()
-        tag = database.resolve_tag(sequence[len(search.FIXED_A):])
-        target = next((t for t in database.PRODUCT_TARGETS if (name or "").endswith("_" + t.lower())), None)
-        if target is None:
-            return False
-        value = (_评分缓存["rows"].get(tag) or {}).get(f"iptm_{target.lower()}")
-        return value is not None and math.isfinite(value)
-
-    待查 = sorted({s["msa_job"] for s in states if s.get("msa_job") is not None and not s.get("gpu_ids") and s.get("sequence") and needed(s["sequence"])})
-    索引 = {}
-    查询失败 = False
-    if 待查:
-        try:
-            详情 = hq("job", "info", ",".join(map(str, 待查)))
-            for item in 详情:
-                信息 = item.get("info", item)
-                编号 = 信息.get("id", item.get("id"))
-                if 编号 is not None:
-                    索引[编号] = 信息
-        except (RuntimeError, OSError, ValueError):
-            查询失败 = True
-            print("MSA 状态查询暂时失败，未就绪序列保持等待", flush=True)
+    if not states:
+        return released
+    活动任务 = 名字到任务()
+    requeue_lost(活动任务, states)
     for state in states:
-        job_id = state.get("msa_job")
         sequence = state.get("sequence")
-        if state.get("gpu_ids") or not sequence:
+        if not sequence:
             continue
+        submitted = list(state.get("submitted_names") or ())
+        submitted_set = set(submitted)
+        requests = state.get("gpu_pending") or []
+        pending = [request for request in requests if request["name"] not in submitted_set]
+        if not pending:
+            continue
+        msa_name = state.get("msa_name")
         if needed(sequence):
-            if 查询失败 or job_id is None:
-                continue
-            job = 索引.get(job_id)
-            if job is not None and job.get("name") and job["name"] != _msa_name(sequence):
-                job = None  # 日志重置后旧号撞新任务：视为丢失
-            stats = (job or {}).get("task_stats") or {}
-            if job is not None and not any(stats.get(key) for key in ("failed", "canceled", "aborted")):
-                continue  # 运行/等待/已完成但缓存未就绪：继续等
-            if job is not None and (only_ids is None or job_id in only_ids):
-                raise RuntimeError(f"MSA 任务 {job_id} 未成功，拒绝放行 GPU 推理")
-            # MSA 丢失/失败：置休眠，由 ensure_prefetch 按水位逐条恢复，禁止一次性全部重提。
-            # 必须同时清掉 gpu_pending：否则 refill 的 register_gpu 仍会把请求
-            # 挂在死号上（submit_msa 见 msa_job 非空直接返回旧号），pending 越积越多却永远等不到 MSA 完成——2026-11-29 实测该循环致守护反复退出、80G作业多次被连带终止。
-            state["msa_job"] = None
-            state["gpu_pending"] = []
-            write_state(sequence, state)
+            stats = (活动任务.get(msa_name) or {}).get("task_stats") or {}
+            pending_names = {request["name"] for request in pending}
+            if (waiting_names is None or pending_names & waiting_names) and any(
+                    stats.get(key) for key in ("failed", "canceled", "aborted")):
+                raise RuntimeError(f"MSA 任务 {msa_name} 未成功，拒绝放行 GPU 推理")
             continue
-        有效请求 = [r for r in state.get("gpu_pending", []) if os.path.isfile(r["json_path"])]
+        有效请求 = [request for request in pending if os.path.isfile(request["json_path"])]
         if not 有效请求:
-            continue  # 独立预取保持就绪，不得用空 gpu_ids 冒充已放行
-        # 同名去重（历史跨目录重复请求），保留优先级较高者
+            continue
         按名 = {}
         for r in 有效请求:
             old = 按名.get(r.get("name"))
             if old is None or int(r.get("priority", 0)) > int(old.get("priority", 0)):
                 按名[r.get("name")] = r
-        gpu_ids = []
         for request in 按名.values():
             name = request.get("name")
-            同名活动 = 活动任务名().get(name)
+            同名活动 = 活动任务.get(name)
             if 同名活动 is not None:
-                gpu_ids.append(同名活动)  # refill 已直提同名任务，接管不重提
+                submitted.append(name)  # 已在队，接管
+                released.append(name)
                 continue
-            if 靶标已有分(sequence, name):
-                continue  # 已收割出分，不重复预测
-            gpu_ids.append(adapter.submit(request["json_path"], request["env"], request["task_root"], priority=request["priority"], gpus=request.get("gpus", 1), cpus=1, name=name, allow_msa=False))
-        state["gpu_pending"] = list(按名.values())
-        state["gpu_ids"] = gpu_ids
+            # 已有分不重跑（补采种子除外）
+            if not re.search(r"_s\d+$", name or ""):
+                sys.path.insert(0, str(HERE.parent))
+                import 小肽数据库 as database
+                import 小肽优化_无限 as search
+                rows = database.load_database()
+                tag = database.resolve_tag(sequence[len(search.FIXED_A):])
+                target = next((t for t in database.PRODUCT_TARGETS if (name or "").endswith("_" + t.lower())), None)
+                if target is not None:
+                    value = (rows.get(tag) or {}).get(f"iptm_{target.lower()}")
+                    if value is not None and math.isfinite(value):
+                        continue
+            adapter.submit(request["json_path"], request["env"], request["task_root"], priority=request["priority"], gpus=request.get("gpus", 1), cpus=1, name=name, allow_msa=False)
+            submitted.append(name)
+            released.append(name)
+        # 已提交后仍保留原请求，供重提优先级或账本服主切换时复用；同名请求只保留最高优先级版本
+        state["gpu_pending"] = [request for request in requests if request["name"] in submitted_set]
+        state["gpu_pending"].extend(按名.values())
+        state["submitted_names"] = submitted
         write_state(sequence, state)
-        if job_id is not None:
-            replacements[job_id] = gpu_ids
-        print(f"MSA 就绪，已提交 GPU 任务 {gpu_ids}", flush=True)
-    return replacements
-
-
-def resolve_ids(ids):
-    current = set(ids)
-    states = _read_states()
-    # msa_job→gpu_ids 映射必须核验名字：陈旧号撞新任务时不得当成“已放行”。
-    名字索引 = {}
-    try:
-        名字索引 = {(j.get("info", j)).get("id"): (j.get("info", j)).get("name") for j in hq("job", "list", "--all")}
-    except (RuntimeError, OSError, ValueError):
-        名字索引 = None
-    replacements = {}
-    for state in states:
-        mid = state.get("msa_job")
-        if mid not in current or not state.get("gpu_ids"):
-            continue
-        if 名字索引 is not None:
-            if 名字索引.get(mid) != _msa_name(state.get("sequence", "")):
-                continue  # 号已不属于本序列的 MSA，不能替换等待集
-        replacements[mid] = state["gpu_ids"]
-    改号 = {}
-    for state in states:
-        改号.update({int(old): int(new) for old, new in (state.get("gpu_replaced") or {}).items()})
-    for old in current:
-        new, seen = old, set()
-        while new in 改号 and new not in seen:
-            seen.add(new)
-            new = 改号[new]
-        if new != old:
-            replacements[old] = [new]
-    replacements.update(advance_pending(current))
-    return [new for old in ids for new in replacements.get(old, [old])]
-
-
-def reprioritize_waiting():
-    """把已放行但仍在纯等待的 GPU 任务按全库缺口重算优先级；过低则取消重提。
-
-    先写状态（gpu_ids 换新号 + gpu_replaced 旧→新）再取消旧任务，
-    编排侧 resolve_ids 会据此把等待集里的旧号无缝换成新号。"""
-    import af3任务 as adapter
-    states = _read_states()
-    replacements = {}
-    for state in states:
-        sequence = state.get("sequence")
-        pending = state.get("gpu_pending") or []
-        if not sequence or not pending:
-            continue
-        _, priorities = 各靶标优先级(sequence)
-        if not state.get("gpu_ids"):
-            changed = False
-            for request in pending:
-                target = next((t for t in priorities if (request.get("name") or "").endswith("_" + t.lower())), None)
-                if target is not None and priorities[target] > int(request.get("priority", 0)):
-                    request["priority"] = priorities[target]
-                    changed = True
-            if changed:
-                write_state(sequence, state)
-            continue
-        if len(pending) != len(state["gpu_ids"]) or needed(sequence):
-            continue
-        ids = state["gpu_ids"]
-        索引 = {}
-        查询号 = sorted(set(ids))
-        try:
-            for start in range(0, len(查询号), 100):
-                for item in hq("job", "info", ",".join(map(str, 查询号[start:start + 100]))):
-                    信息 = item.get("info", item)
-                    编号 = 信息.get("id", item.get("id"))
-                    if 编号 is not None:
-                        索引[编号] = 信息
-        except (RuntimeError, OSError, ValueError) as exc:
-            print(f"序列 {sequence[:16]}… 状态查询暂时失败，本轮跳过（重跑可续）：{exc}", flush=True)
-            continue
-        已处理 = set()
-        for index, request in enumerate(pending):
-            job_id = ids[index]
-            if job_id in 已处理:
-                continue
-            stats = (索引.get(job_id) or {}).get("task_stats") or {}
-            if job_id not in 索引 or any(stats.get(key) for key in ("running", "finished", "failed", "canceled", "aborted")):
-                continue  # 只纠正纯等待任务，绝不碰运行中/已终态
-            target = next((t for t in priorities if (request.get("name") or "").endswith("_" + t.lower())), None)
-            want = priorities.get(target, 0) if target is not None else 0
-            if want <= int(request.get("priority", 0)):
-                continue
-            old_priority = int(request.get("priority", 0))
-            new_id = adapter.submit(request["json_path"], request["env"], request["task_root"], priority=want, gpus=request.get("gpus", 1), cpus=1, name=request.get("name"), allow_msa=False)
-            request["priority"] = want
-            state["gpu_ids"] = [new_id if 旧 == job_id else 旧 for 旧 in state["gpu_ids"]]
-            state.setdefault("gpu_replaced", {})[str(job_id)] = new_id
-            已处理.add(job_id)
-            write_state(sequence, state)
-            for attempt in range(5):
-                try:
-                    hq("job", "cancel", str(job_id), output="quiet")
-                    break
-                except (RuntimeError, OSError):
-                    if attempt == 4:
-                        raise RuntimeError(f"新任务 {new_id} 已提交但旧任务 {job_id} 取消失败，请手动取消以免重复计算")
-                    time.sleep(1)
-            replacements[job_id] = new_id
-            print(f"GPU 任务 {job_id} 优先级 {old_priority} 过低，已重提为 {new_id}（优先级 {want}，{request.get('name')}）", flush=True)
-    return replacements
-
-
-def requeue_lost():
-    """HQ 日志重置后：gpu_ids 已不在队列（或撞号改名）的状态重新放行；已有分或输入已清理的请求丢弃。"""
-    sys.path.insert(0, str(HERE.parent))
-    import 小肽数据库 as database
-    try:
-        现存 = {job["id"]: job.get("name") for job in hq("job", "list", "--all")}
-    except (RuntimeError, OSError, ValueError):
-        try:
-            hq("server", "info")
-        except (RuntimeError, OSError, ValueError):
-            现存 = {}  # HQ 服务已停止：旧任务号全部失效
-        else:
-            raise  # 服务在线但查询失败：不能把未知当丢失
-    rows = database.load_database()
-    released = 0
-    for state in _read_states():
-        ids = state.get("gpu_ids")
-        sequence = state.get("sequence")
-        if not sequence or not state.get("gpu_pending"):
-            continue
-        请求名 = {r.get("name") for r in state["gpu_pending"]}
-        # 日志重置后旧号可能撞到新任务：仅当号在队列且名字仍匹配本序列请求才算存活
-        if ids and any(编号 in 现存 and 现存[编号] in 请求名 for 编号 in ids):
-            continue
-        tag, priorities = 各靶标优先级(sequence)
-        pending = []
-        for request in state["gpu_pending"]:
-            if not os.path.isfile(request["json_path"]):
-                continue  # 临时输入已被清理，无法重提
-            name = request.get("name") or ""
-            if re.search(r"_s\d+$", name):
-                pending.append(request)  # 补采种子任务是有意重跑，不受已有分判重约束
-                continue
-            target = next((t for t in priorities if name.endswith("_" + t.lower())), None)
-            if target is not None:
-                value = (rows.get(tag) or {}).get(f"iptm_{target.lower()}")
-                if (value is not None and math.isfinite(value)) or database.find_summary(database.canonical_dir(tag, target)):
-                    continue  # 已有分或已有结果文件，不重算
-                request["priority"] = priorities[target]
-            pending.append(request)
-        fresh = read_state(sequence)
-        if fresh.get("gpu_ids") != ids:
-            continue  # 编排已处理，不覆盖
-        if pending == state["gpu_pending"] and not (ids and pending):
-            continue
-        state["gpu_pending"] = pending
-        if pending:
-            state.pop("gpu_ids", None)
-            state.pop("gpu_replaced", None)
-        write_state(sequence, state)
-        released += 1
-        print(f"序列 {tag} 的 HQ 任务已丢失，重新放行 {len(pending)} 个 GPU 请求", flush=True)
+        print(f"MSA {msa_name} 就绪，已提交 GPU 任务 {submitted}", flush=True)
     return released
 
 
+def waiting_for_msa(names):
+    """返回尚未提交、正在等待 MSA 缓存的 GPU 请求名称。"""
+    waiting = set()
+    for state in _read_states():
+        sequence = state.get("sequence")
+        submitted = set(state.get("submitted_names") or ())
+        pending = {request["name"] for request in state.get("gpu_pending", [])
+                   if request["name"] in names and os.path.isfile(request["json_path"])}
+        pending -= submitted
+        if pending and sequence and needed(sequence):
+            waiting.update(pending)
+    return waiting
+
+
 def register_gpu(json_path, env, task_root, priority, gpus, name):
+    from af3任务 import 运行配置
+
     sequence = peptide(json_path)
     state = read_state(sequence)
     pending = state.setdefault("gpu_pending", [])
-    request = {"json_path": str(json_path), "env": dict(env), "task_root": str(task_root), "priority": int(priority), "gpus": int(gpus), "name": name}
-    # 同一序列同一靶标只允许一个请求，与输入目录无关（refill 与预取写不同目录，
-    # 若按路径判重会各放一条 → advance_pending 重复提交同一预测）。优先级取较高者。
+    request = {"json_path": str(json_path), "env": 运行配置(env), "task_root": str(task_root), "priority": int(priority), "gpus": int(gpus), "name": name}
     existing = next((item for item in pending if item["name"] == name), None)
     if existing is None:
         pending.append(request)
@@ -608,25 +515,105 @@ def register_gpu(json_path, env, task_root, priority, gpus, name):
         existing["priority"] = int(priority)
     state["sequence"] = sequence
     write_state(sequence, state)
-    job_id = submit_msa(sequence, task_root, priority)
-    return job_id
+    return submit_msa(sequence, task_root, priority)
+
+
+def rebuild_state(source: Path, destination: Path, *, installed_root: Path | None = None):
+    """在生产暂停时，从留存的输入重建独立的名称状态目录。"""
+    import af3任务 as adapter
+    sys.path.insert(0, str(HERE.parent))
+    import 小肽数据库 as database
+
+    if not source.is_dir():
+        raise FileNotFoundError(source)
+    destination = destination.absolute()
+    安装目录 = installed_root.absolute() if installed_root is not None else destination
+    if destination.exists():
+        raise FileExistsError(destination)
+
+    rows = database.load_database()
+    counts = dict(states=0, requests=0, completed=0, inactive=0, missing_inputs=0, missing_seed_inputs=0, recovered_inputs=0)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".msa-rebuild-") as temporary:
+        staged = Path(temporary)
+        inputs = staged / "inputs"
+        inputs.mkdir()
+        for path in sorted(source.glob("*.json")):
+            state = json.loads(path.read_text(encoding="utf-8"))
+            sequence = state["sequence"]
+            requests = {}
+            for request in state.get("gpu_pending") or ():
+                name = request["name"]
+                base = re.sub(r"_s\d+$", "", name)
+                parsed = database.split_job_name(base)
+                if parsed is None:
+                    raise ValueError(f"{path.name} 的预测任务名称无效：{name}")
+                tag, target = parsed
+                if target not in database.PRODUCT_TARGETS:
+                    counts["inactive"] += 1
+                    continue
+                if base == name:
+                    score = (rows.get(tag) or {}).get(f"iptm_{target.lower()}")
+                    if (score is not None and math.isfinite(score)) or database.find_summary(database.canonical_dir(tag, target)):
+                        counts["completed"] += 1
+                        continue
+                input_path = Path(request["json_path"])
+                if not input_path.is_file():
+                    副本列表 = [source / "inputs" / f"{name}.json", Path(database.db_root()) / "queue_inputs" / f"{name}.json"]
+                    if request.get("task_root"):
+                        副本列表.insert(0, Path(request["task_root"]) / name / f"{name}.json")
+                    if base == name:
+                        副本列表.append(Path(database.canonical_dir(tag, target)) / "input.json")
+                    for 副本 in 副本列表:
+                        if not 副本.is_file():
+                            continue
+                        try:
+                            if adapter.prediction_name(副本) == name and peptide(副本) == sequence:
+                                input_path = 副本
+                                counts["recovered_inputs"] += 1
+                                break
+                        except (OSError, ValueError):
+                            continue
+                    else:
+                        counts["missing_inputs"] += 1
+                        counts["missing_seed_inputs"] += base != name
+                        continue
+                if adapter.prediction_name(input_path) != name or peptide(input_path) != sequence:
+                    raise ValueError(f"{path.name} 的预测请求与输入不一致：{name}")
+                previous = requests.get(name)
+                if previous is None or int(request["priority"]) > int(previous["priority"]):
+                    requests[name] = dict(request, json_path=str(input_path))
+            if requests:
+                for name, request in requests.items():
+                    input_name = f"{name}.json"
+                    shutil.copyfile(request["json_path"], inputs / input_name)
+                    requests[name] = dict(request, json_path=str(安装目录 / "inputs" / input_name), task_root=str(安装目录 / "gpu_tasks"), env=adapter.运行配置(request.get("env", {})))
+                new_state = {"sequence": sequence, "msa_name": _msa_name(sequence),
+                             "gpu_pending": list(requests.values()), "submitted_names": []}
+                (staged / path.name).write_text(json.dumps(new_state, ensure_ascii=False), encoding="utf-8")
+                counts["states"] += 1
+                counts["requests"] += len(requests)
+        staged.rename(destination)
+    return counts
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "advance", "capacity", "reprioritize", "requeue"))
+    parser.add_argument("command", choices=("run", "advance", "capacity", "rebuild-state"))
     parser.add_argument("--sequence")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--cpus", type=int)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--destination", type=Path)
+    parser.add_argument("--installed-root", type=Path)
     args = parser.parse_args()
     if args.command == "capacity":
         print(json.dumps(free_cpu_capacity()))
     elif args.command == "advance":
         print(json.dumps(advance_pending()))
-    elif args.command == "reprioritize":
-        print(json.dumps(reprioritize_waiting()))
-    elif args.command == "requeue":
-        print(json.dumps(requeue_lost()))
+    elif args.command == "rebuild-state":
+        if args.source is None or args.destination is None:
+            parser.error("rebuild-state 需要 --source 和 --destination")
+        print(json.dumps(rebuild_state(args.source, args.destination, installed_root=args.installed_root)))
     else:
         prepare(args.sequence, args.work_dir, args.cpus)
     return 0

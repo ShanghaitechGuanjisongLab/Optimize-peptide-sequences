@@ -131,6 +131,16 @@ class FourTargetTests(unittest.TestCase):
             self.assertNotIn(self.common.FIXED_A + 可变区, 文本)
         self.assertEqual(json.dumps(数据), 原数据)
 
+    def test_前五样本数显示实际结果且不依赖统计完成(self):
+        import 信息汇总 as 汇总
+
+        记录 = [(0.3, "new", {"obj_n": None}, [0.6, 0.5]), (0.2, "partial", {"obj_n": 3}, [0.5, 0.4]), (0.1, "history", {"obj_n": 8}, [0.5, 0.2])]
+        结果数 = {"new": {"HTR1A": 5, "ASIC1A": 5}, "partial": {"HTR1A": 6, "ASIC1A": 5}, "history": {"HTR1A": 2, "ASIC1A": 2}}
+        with patch.object(汇总.排名, "读取排名", return_value=记录), patch.object(汇总.排名.db, "extract_sample_iptms", side_effect=lambda 目录, 靶标: [0.0] * 结果数[Path(目录).name.rsplit("_", 1)[0]][靶标]):
+            前五 = 汇总.读取前五()
+        self.assertEqual([行["样本数"] for 行 in 前五["记录"]], [5, 5, 8])
+        self.assertIn("样本", 汇总.格式化汇总({"查询时间": "测试", "前五": 前五, "运行靶标": [], "Slurm等待": [], "HQ等待": [], "错误": {}}))
+
     def test_汇总运行表包含CPU任务且GPU任务保留显存(self):
         import 信息汇总 as 汇总
 
@@ -309,6 +319,17 @@ class FourTargetTests(unittest.TestCase):
             同步.assert_called_once_with(exclude_jobs=set())
             self.assertEqual(结果["前五"], 前五)
 
+    def test_主表包含截断记录时拒绝覆盖(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PEPOPT_DB_ROOT": directory}):
+            self.db.upsert_result("s000", "HTR1A", 0.8)
+            master = Path(self.db.paths()["master_csv"])
+            with master.open("a", encoding="utf-8") as stream:
+                stream.write("s001,\n")
+            before = master.read_bytes()
+            with self.assertRaisesRegex(ValueError, "主表存在不完整记录"):
+                self.db.upsert_result("s002", "HTR1A", 0.6)
+            self.assertEqual(master.read_bytes(), before)
+
     def test_切换口径备份旧统计并保留暂停靶标(self):
         with tempfile.TemporaryDirectory() as 目录, patch.dict(os.environ, {"PEPOPT_DB_ROOT": 目录, "PEPOPT_RESULTS_DIR": str(Path(目录) / "af3_results")}):
             for 靶标, 评分 in (("HTR1A", 0.9), ("ASIC1A", 0.6), ("BIN1", 0.8), ("UNC13C", 0.7)):
@@ -475,17 +496,19 @@ class FourTargetTests(unittest.TestCase):
             w.writeheader()
             w.writerow({"tag": "sold", "var_region": self.common.ORIG_TAIL,
                         "peptide": self.common.SEQ_202, "first_seen": "old"})
-        result = self.db.initialize_four_target_campaign(str(archive))
-        self.assertTrue(result["initialized"])
-        rows = self.db.load_database()
-        self.assertEqual(len(rows), 1)
-        row = next(iter(rows.values()))
-        self.assertEqual(row["iptm_htr1a"], 0.9)
-        self.assertEqual(row["iptm_bin1"], 0.8)
-        self.assertIsNone(row["iptm_asic1a"])
-        self.assertIsNone(row["obj_n"])
-        self.assertIsNone(self.db.objective_product(row))
-        self.assertEqual(self.db.refresh_best(), [])
+        # 用独立空目录作为当前库，避免共享 PEPOPT_DB_ROOT 里已有 sequences.csv 触发防覆盖守卫
+        with tempfile.TemporaryDirectory() as 新库目录, patch.dict(os.environ, {"PEPOPT_DB_ROOT": 新库目录}):
+            result = self.db.initialize_four_target_campaign(str(archive))
+            self.assertTrue(result["initialized"])
+            rows = self.db.load_database()
+            self.assertEqual(len(rows), 1)
+            row = next(iter(rows.values()))
+            self.assertEqual(row["iptm_htr1a"], 0.9)
+            self.assertEqual(row["iptm_bin1"], 0.8)
+            self.assertIsNone(row["iptm_asic1a"])
+            self.assertIsNone(row["obj_n"])
+            self.assertIsNone(self.db.objective_product(row))
+            self.assertEqual(self.db.refresh_best(), [])
 
     def test_summary_fallback_and_backlog_limit(self):
         old_root = os.environ["PEPOPT_DB_ROOT"]
@@ -598,12 +621,14 @@ class FourTargetTests(unittest.TestCase):
         spec.loader.exec_module(tasks)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            tag = self.db.resolve_tag(self.common.ORIG_TAIL)
             for target, memory in (("HTR1A", "5:10"), ("BIN1", "6.5:13"),
                                    ("ASIC1A", "22:44"), ("UNC13C", "32.5:65")):
                 with self.subTest(target=target):
                     path = root / f"{target.lower()}.json"
+                    name = f"{tag}_{target.lower()}"
                     path.write_text(json.dumps(self.common.create_af3_json(
-                        self.common.SEQ_202, self.inf.TARGET_SEQS[target], target.lower(),
+                        self.common.SEQ_202, self.inf.TARGET_SEQS[target], name,
                         target_copies=self.inf.TARGET_COPIES.get(target, 1))))
                     with patch.dict(os.environ, {"PEPOPT_MSA_PIPELINE": "0"}), \
                             patch.object(tasks, "gen_task", return_value=str(root)), \
@@ -611,20 +636,24 @@ class FourTargetTests(unittest.TestCase):
                         submit.return_value.stdout = "ID=17"
                         submit.return_value.stderr = ""
                         submit.return_value.returncode = 0
-                        self.assertEqual(tasks.submit(str(path), {}, str(root)), 17)
+                        self.assertEqual(tasks.submit(str(path), {}, str(root)), name)
                         arguments = submit.call_args.args[0]
+                        self.assertEqual(arguments[arguments.index("--name") + 1], name)
                         self.assertEqual(arguments[arguments.index("--gpu-memory") + 1], memory)
                         self.assertEqual(arguments[arguments.index("--cpus") + 1], "1")
                         下限, 上限 = tasks.显存需求范围(str(path), {})
                         self.assertEqual(下限 * 2, 上限)
             path = root / "htr1a.json"
+            payload = json.loads(path.read_text())
+            payload.update(name=f"{tag}_htr1a_s2", modelSeeds=[2])
+            path.write_text(json.dumps(payload))
             with patch.dict(os.environ, {"PEPOPT_AF3_CPUS": "2", "PEPOPT_MSA_PIPELINE": "0"}), \
                     patch.object(tasks, "gen_task", return_value=str(root)), \
                     patch.object(tasks.subprocess, "run") as submit:
                 submit.return_value.stdout = "ID=18"
                 submit.return_value.stderr = ""
                 submit.return_value.returncode = 0
-                self.assertEqual(tasks.submit(str(path), {}, str(root)), 18)
+                self.assertEqual(tasks.submit(str(path), {}, str(root)), payload["name"])
                 arguments = submit.call_args.args[0]
                 self.assertEqual(arguments[arguments.index("--cpus") + 1], "2")
                 tasks.submit(str(path), {}, str(root), cpus=4)
@@ -661,30 +690,48 @@ class FourTargetTests(unittest.TestCase):
                 path = root / f"snew_{target.lower()}.json"
                 path.write_text(json.dumps(self.common.create_af3_json(self.common.SEQ_202, self.inf.TARGET_SEQS[target], path.stem, **self.inf.target_af3_options(target))))
                 inputs.append(str(path))
-            msa_calls, gpu_calls = [], []
+            msa_name = pipeline._msa_name(self.common.SEQ_202)
+            msa_jobs = []
+
+            def 提交或查询(*参数, **kwargs):
+                if 参数[0] == "job":
+                    return msa_jobs
+                self.assertEqual(参数[0], "submit")
+                msa_jobs.append({"id": 500, "name": msa_name, "task_stats": {"waiting": 1}})
+                return "500"
+
             with patch.object(pipeline.cache, "load", return_value=None), \
                     patch.object(pipeline, "msa_cpu_count", return_value=7), \
-                    patch.object(pipeline, "hq", side_effect=lambda *参数, **kw: [{"id": 500, "task_stats": {"waiting": 1}}] if 参数[0] == "job" else "500") as 提交:
-                ids = [tasks.submit(path, env, str(root)) for path in inputs]
-                self.assertEqual(ids, [500, 500])
+                    patch.object(pipeline, "hq", side_effect=提交或查询) as 提交:
+                names = [tasks.submit(path, env, str(root)) for path in inputs]
+                self.assertEqual(names, [Path(path).stem for path in inputs])
                 提交调用 = [调用 for 调用 in 提交.call_args_list if 调用.args[0] == "submit"]
                 self.assertEqual(len(提交调用), 1)
-                self.assertIn("7", 提交调用[0].args)
+                self.assertEqual(提交调用[0].args[提交调用[0].args.index("--name") + 1], msa_name)
+                self.assertTrue(all("7" in 调用.args for 调用 in 提交调用))
                 with patch.object(tasks.subprocess, "run", side_effect=AssertionError("MSA前不得提交GPU")):
-                    self.assertEqual(pipeline.resolve_ids([500]), [500])
+                    状态 = pipeline.read_state(self.common.SEQ_202)
+                self.assertEqual(状态["gpu_pending"][0]["json_path"], str(inputs[0]))  # 首次登记只创建请求，不能立即放行
+                with patch.object(tasks.subprocess, "run", side_effect=AssertionError("MSA前不得提交GPU")):
+                    self.assertEqual(pipeline.advance_pending(set(names)), [])
+                    msa_jobs[:] = [{"id": 500, "name": "unrelated", "task_stats": {"finished": 1}}]
+                    self.assertEqual(pipeline.advance_pending(set(names)), [])
+                    self.assertEqual(pipeline.waiting_for_msa(set(names)), set(names))
+                self.assertEqual(pipeline.read_state(self.common.SEQ_202)["msa_name"], msa_name)
             with patch.object(pipeline.cache, "load", return_value={"unpairedMsa": "x", "pairedMsa": "x", "templates": []}), \
-                    patch.object(pipeline, "hq", return_value=[{"id": 500, "task_stats": {"finished": 1}}]), \
+                    patch.object(pipeline, "hq", return_value=msa_jobs), \
                     patch.object(tasks, "gen_task", return_value=str(root)), \
                     patch.object(tasks.subprocess, "run") as 提交:
                 提交.return_value = Mock(returncode=0, stdout="ID=501", stderr="")
-                self.assertEqual(pipeline.resolve_ids([500]), [501, 501])
+                self.assertEqual(pipeline.advance_pending(set(names)), names)
                 self.assertEqual(len(提交.call_args_list), 2)
                 self.assertTrue(all(调用.args[0][调用.args[0].index("--cpus") + 1] == "1" for 调用 in 提交.call_args_list))
-            with patch.object(pipeline, "hq", return_value=[{"id": 500, "task_stats": {"failed": 1}}]):
+            with patch.object(pipeline.cache, "load", return_value=None), \
+                    patch.object(pipeline, "hq", return_value=[{"id": 700, "name": msa_name, "task_stats": {"failed": 1}}]):
                 状态 = pipeline.read_state(self.common.SEQ_202)
-                状态.pop("gpu_ids", None)
+                状态.pop("submitted_names", None)
                 pipeline.write_state(self.common.SEQ_202, 状态)
-                with self.assertRaisesRegex(RuntimeError, "MSA 任务 500 未成功"):
+                with self.assertRaisesRegex(RuntimeError, f"MSA 任务 {msa_name} 未成功"):
                     pipeline.advance_pending()
 
     def test_MSA内部四个数据库搜索分摊预约CPU(self):
@@ -703,46 +750,50 @@ class FourTargetTests(unittest.TestCase):
         self.assertIn("--norun_inference", 命令)
         self.assertEqual(运行.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], "")
 
-    def test_MSA预取仅在无缓存就绪待GPU序列时提交(self):
+    def test_MSA预取按在途及缓存就绪序列补满水位(self):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}), \
                 patch("小肽数据库.load_sequence_registry", return_value={}), \
                 patch("小肽数据库.load_database", return_value={}), \
+                patch("小肽优化_无限.attempted_vars", return_value=set()), \
                 patch.object(pipeline, "hq", return_value=[{"id": 1, "ended": None, "configuration": {"hostname": "node1"}}]):
-            root = Path(directory)
+            first, second, third, fourth = [self.common.FIXED_A + suffix for suffix in ("ACD", "EFG", "HIK", "LMN")]
+            jobs = {}
+            ready = set()
+
             def 模拟提交(sequence, *args):
-                # 模拟真实 submit_msa+绑定：写入 msa_job 并生成 GPU 请求，
-                # 否则“pending 为空且 MSA 在途”按新口径会被误判为不占名额。
-                pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 800,
-                                                "gpu_pending": [{"json_path": "/tmp/x.json", "env": {}, "task_root": "/tmp/t", "priority": 0, "gpus": 1, "name": "msa_pending_" + sequence[-6:]}]})
-                return 800
+                name = pipeline._msa_name(sequence)
+                gpu_name = f"{sequence[-3:].lower()}_htr1a"
+                pipeline.write_state(sequence, {"sequence": sequence, "msa_name": name,
+                                                "gpu_pending": [{"name": gpu_name}]})
+                jobs[name] = {"id": 800 + len(jobs), "name": name, "task_stats": {"waiting": 1}}
+                return name
+
             with patch.object(pipeline, "submit_msa", side_effect=模拟提交) as 提交, \
-                    patch.object(pipeline, "bind_prefetch_gpu", return_value=True):
-                结果 = pipeline.ensure_prefetch(jobs=[], picker=lambda n: [self.common.FIXED_A + "NEWPEPTIDE1"][:n])
-                self.assertEqual(结果["msa_job"], 800)
-                真名 = pipeline._msa_name(self.common.FIXED_A + "NEWPEPTIDE1")
-                # 单节点水位=节点数+1=2：在途 MSA 占 1 个名额，允许再预取 1 条补满后备。
-                for _ in range(20):
-                    pipeline.ensure_prefetch(jobs=[{"id": 800, "name": 真名, "task_stats": {"running": 1}}, {"id": 900, "name": "gpu_test", "task_stats": {"waiting": 1}}], picker=lambda n: [self.common.FIXED_A + "OTHERPEPTIDE2"])
-                已抽序列 = {调用.args[0] for 调用 in 提交.call_args_list}
-                self.assertIn(self.common.FIXED_A + "OTHERPEPTIDE2", 已抽序列)  # 第二条被抽中补满水位2
-                # 后续 OTHERPEPTIDE3/4 也能被抽中，证明预取按新口径持续推进。
-                with patch("小肽优化_无限.attempted_vars", return_value=set()):
-                    pipeline.ensure_prefetch(jobs=[{"id": 800, "name": 真名, "task_stats": {"running": 1}}], picker=lambda n: [self.common.FIXED_A + "OTHERPEPTIDE3"])
-                    pipeline.ensure_prefetch(jobs=[{"id": 800, "name": 真名, "task_stats": {"canceled": 1}}], picker=lambda n: [self.common.FIXED_A + "THIRDPEPTIDE4"])
-                已抽序列 = {调用.args[0] for 调用 in 提交.call_args_list}
-                self.assertIn(self.common.FIXED_A + "OTHERPEPTIDE3", 已抽序列)
-                self.assertIn(self.common.FIXED_A + "THIRDPEPTIDE4", 已抽序列)
-                with patch.object(pipeline, "needed", return_value=False):
-                    self.assertEqual(pipeline.ensure_prefetch(jobs=[{"id": 800, "task_stats": {"running": 1}}])["msa_job"], 800)
+                    patch.object(pipeline, "bind_prefetch_gpu", return_value=True), \
+                    patch.object(pipeline, "needed", side_effect=lambda sequence: sequence not in ready):
+                结果 = pipeline.ensure_prefetch(jobs=[], picker=lambda count: [first][:count])
+                self.assertEqual(结果["msa_name"], pipeline._msa_name(first))
+                pipeline.ensure_prefetch(jobs=list(jobs.values()), picker=lambda count: [second][:count])
+                ready.add(first)
+                jobs[pipeline._msa_name(first)]["task_stats"] = {"finished": 1}
+                满水位 = Mock(side_effect=AssertionError("已有一条在途和一条就绪，水位已满"))
+                pipeline.ensure_prefetch(jobs=list(jobs.values()), picker=满水位)
+                满水位.assert_not_called()
+                jobs["acd_htr1a"] = {"id": 900, "name": "acd_htr1a", "task_stats": {"finished": 1}}
+                pipeline.ensure_prefetch(jobs=list(jobs.values()), picker=lambda count: [third][:count])
+                jobs[pipeline._msa_name(second)]["task_stats"] = {"canceled": 1}
+                pipeline.ensure_prefetch(jobs=list(jobs.values()), picker=lambda count: [fourth][:count])
+                self.assertEqual([调用.args[0] for 调用 in 提交.call_args_list], [first, second, third, fourth])
 
     def test_MSA至少预约四核防超订(self):
+        self.node.load_hq_adapter()
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
             with patch.object(pipeline.cache, "load", return_value=None), \
                     patch.object(pipeline, "msa_cpu_count", return_value=1), \
-                    patch.object(pipeline, "hq", return_value="600") as 提交:
-                self.assertEqual(pipeline.submit_msa(self.common.SEQ_202, directory, 0), 600)
+                    patch.object(pipeline, "hq", side_effect=[[], "600"]) as 提交:
+                self.assertEqual(pipeline.submit_msa(self.common.SEQ_202, directory, 0), pipeline._msa_name(self.common.SEQ_202))
             参数 = 提交.call_args.args
             self.assertEqual(参数[参数.index("--cpus") + 1], "4")
 
@@ -750,25 +801,19 @@ class FourTargetTests(unittest.TestCase):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
             seq = self.common.SEQ_202
-            pipeline.write_state(seq, {"sequence": seq, "msa_job": 208})
-            def 假hq(*参数, **关键字):
-                if 参数[:2] == ("job", "info"):
-                    return [{"info": {"id": 208, "name": "别人的任务", "task_stats": {"running": 1}}}]
-                return "600"
+            name = pipeline._msa_name(seq)
+            pipeline.write_state(seq, {"sequence": seq, "msa_name": 208})  # 模拟旧状态的过期编号
             with patch.object(pipeline.cache, "load", return_value=None), \
                     patch.object(pipeline, "msa_cpu_count", return_value=4), \
-                    patch.object(pipeline, "hq", side_effect=假hq):
-                self.assertEqual(pipeline.submit_msa(seq, directory, 0), 600)
-            self.assertEqual(pipeline.read_state(seq)["msa_job"], 600)
-            # 号在队且名字匹配 → 复用不重提
-            pipeline.write_state(seq, {"sequence": seq, "msa_job": 600})
-            def 真号(*参数, **关键字):
-                if 参数[:2] == ("job", "info"):
-                    return [{"info": {"id": 600, "name": pipeline._msa_name(seq), "task_stats": {"waiting": 1}}}]
-                raise AssertionError("不应重提")
+                    patch.object(pipeline, "hq", side_effect=lambda *参数, **kwargs: [] if 参数[:2] == ("job", "list") else "600"):
+                self.assertEqual(pipeline.submit_msa(seq, directory, 0), name)
+            self.assertEqual(pipeline.read_state(seq)["msa_name"], name)
+            # 当前队列存在同名任务 → 复用，不再提交
             with patch.object(pipeline.cache, "load", return_value=None), \
-                    patch.object(pipeline, "hq", side_effect=真号):
-                self.assertEqual(pipeline.submit_msa(seq, directory, 0), 600)
+                    patch.object(pipeline, "名字到任务", return_value={name: {"id": 601, "name": name, "task_stats": {"waiting": 1}}}), \
+                    patch.object(pipeline, "hq") as 提交:
+                self.assertEqual(pipeline.submit_msa(seq, directory, 0), name)
+                self.assertFalse(any(调用.args and 调用.args[0] == "submit" for 调用 in 提交.call_args_list))
 
     def test_MSA水位等于运行节点数两倍(self):
         self.node.load_hq_adapter()
@@ -780,7 +825,7 @@ class FourTargetTests(unittest.TestCase):
             已提交 = []
             def 提交(sequence, *args):
                 已提交.append(sequence)
-                pipeline.write_state(sequence, {"sequence": sequence, "msa_job": len(已提交)})
+                pipeline.write_state(sequence, {"sequence": sequence, "msa_name": len(已提交)})
                 return len(已提交)
             with patch.object(pipeline, "hq", return_value=workers), patch.object(pipeline, "bind_prefetch_gpu", return_value=True), patch.object(pipeline, "submit_msa", side_effect=提交):
                 候选 = [self.common.FIXED_A + "NEWPEPTIDE1", self.common.FIXED_A + "OTHERPEPTIDE2", self.common.FIXED_A + "THIRDPEPTIDE3", self.common.FIXED_A + "FOURTHPEPTIDE4"]
@@ -792,7 +837,7 @@ class FourTargetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
             root = Path(directory)
             sequence = self.common.SEQ_202
-            pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 500})
+            pipeline.write_state(sequence, {"sequence": sequence, "msa_name": 500})
             with patch.object(pipeline.cache, "load", return_value=None), patch.object(pipeline, "needed", return_value=False):
                 def 准备(序列, 靶标, 目录):
                     Path(目录).mkdir(parents=True, exist_ok=True)
@@ -805,19 +850,19 @@ class FourTargetTests(unittest.TestCase):
                     self.assertTrue(pipeline.bind_prefetch_gpu(sequence))
             状态 = pipeline.read_state(sequence)
             self.assertEqual(len(状态["gpu_pending"]), 2)
-            self.assertNotIn("gpu_ids", 状态)
+            self.assertNotIn("submitted_names", 状态)
             状态.pop("gpu_pending")
             pipeline.write_state(sequence, 状态)
             with patch.object(pipeline, "hq", return_value=[{"id": 500, "task_stats": {"finished": 1}}]), patch.object(pipeline, "needed", return_value=False):
-                self.assertEqual(pipeline.advance_pending(), {})
-                self.assertNotIn("gpu_ids", pipeline.read_state(sequence))
+                self.assertEqual(pipeline.advance_pending(), [])
+                self.assertNotIn("submitted_names", pipeline.read_state(sequence))
 
     def test_预取GPU优先级与补采缺口同口径(self):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
             sequence = self.common.SEQ_202
             tag = self.db.resolve_tag(sequence[len(self.common.FIXED_A):])
-            pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 500})
+            pipeline.write_state(sequence, {"sequence": sequence, "msa_name": 500})
             def 准备(序列, 靶标, 目录):
                 Path(目录).mkdir(parents=True, exist_ok=True)
                 for target in 靶标:
@@ -886,14 +931,14 @@ class FourTargetTests(unittest.TestCase):
             p2 = Path(directory) / "queue_inputs" / f"{name}.json"; p2.parent.mkdir(parents=True); p2.write_text(内容)
             req1 = {"json_path": str(p1), "env": {}, "task_root": str(Path(directory) / "t"), "priority": 0, "gpus": 1, "name": name}
             req2 = dict(req1, json_path=str(p2), priority=23)
-            pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 500, "gpu_pending": [req1, req2]})
+            pipeline.write_state(sequence, {"sequence": sequence, "msa_name": 500, "gpu_pending": [req1, req2]})
             with patch.object(pipeline, "needed", return_value=False), \
                     patch.object(pipeline, "hq", return_value=[{"id": 77, "name": name, "task_stats": {"running": 1}}]), \
                     patch("af3任务.submit") as 提交:
                 pipeline.advance_pending()
             提交.assert_not_called()
             状态 = pipeline.read_state(sequence)
-            self.assertEqual(状态["gpu_ids"], [77])
+            self.assertEqual(状态["submitted_names"], [name])
             self.assertEqual(len(状态["gpu_pending"]), 1)
 
     def test_advance_pending已有分靶标不重复提交(self):
@@ -905,79 +950,73 @@ class FourTargetTests(unittest.TestCase):
             内容 = json.dumps(self.common.create_af3_json(sequence, self.inf.TARGET_SEQS["HTR1A"], name, **self.inf.target_af3_options("HTR1A")))
             p1 = Path(directory) / "inputs" / f"{name}.json"; p1.parent.mkdir(parents=True); p1.write_text(内容)
             req = {"json_path": str(p1), "env": {}, "task_root": str(Path(directory) / "t"), "priority": 23, "gpus": 1, "name": name}
-            pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 500, "gpu_pending": [req]})
+            pipeline.write_state(sequence, {"sequence": sequence, "msa_name": 500, "gpu_pending": [req]})
             with patch.object(pipeline, "needed", return_value=False), \
                     patch.object(pipeline, "hq", return_value=[]), \
                     patch("小肽数据库.load_database", return_value={tag: {"iptm_htr1a": 0.6}}), \
                     patch("af3任务.submit") as 提交:
                 pipeline.advance_pending()
             提交.assert_not_called()
-            self.assertEqual(pipeline.read_state(sequence)["gpu_ids"], [])
+            self.assertEqual(pipeline.read_state(sequence)["submitted_names"], [])
 
     def test_纯等待GPU任务按缺口重提且旧号无缝替换(self):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
             sequence = self.common.SEQ_202
             tag = self.db.resolve_tag(sequence[len(self.common.FIXED_A):])
-            请求 = {"json_path": f"/tmp/{tag}_htr1a.json", "env": {}, "task_root": "/tmp/tasks", "priority": 0, "gpus": 1, "name": f"{tag}_htr1a"}
-            pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 500, "gpu_pending": [dict(请求)], "gpu_ids": [700]})
-            运行序列 = self.common.FIXED_A + "RUNNINGPEP"
-            运行tag = self.db.resolve_tag("RUNNINGPEP")
-            pipeline.write_state(运行序列, {"sequence": 运行序列, "msa_job": 501, "gpu_pending": [dict(请求, name=f"{运行tag}_htr1a")], "gpu_ids": [701]})
+            等待名 = f"{tag}_htr1a"
+            运行名 = f"{self.db.resolve_tag('RUNNINGPEP')}_htr1a"
+            等待请求 = {"json_path": f"/tmp/{等待名}.json", "env": {}, "task_root": "/tmp/tasks", "priority": 0, "gpus": 1, "name": 等待名}
+            运行请求 = dict(等待请求, name=运行名)
+            pipeline.write_state(sequence, {"sequence": sequence, "msa_name": "msa_a", "gpu_pending": [等待请求], "submitted_names": [等待名]})
+            pipeline.write_state(self.common.FIXED_A + "RUNNINGPEP", {"sequence": self.common.FIXED_A + "RUNNINGPEP", "msa_name": "msa_b", "gpu_pending": [运行请求], "submitted_names": [运行名]})
+            任务表 = {等待名: {"id": 700, "name": 等待名, "task_stats": {"waiting": 1}}, 运行名: {"id": 701, "name": 运行名, "task_stats": {"running": 1}}}
             调用 = []
             def 假hq(*参数, **关键字):
                 调用.append(参数)
-                if 参数[:2] == ("job", "info"):
-                    return [{"info": {"id": int(编号), "task_stats": {"waiting" if 编号 == "700" else "running": 1}}} for 编号 in 参数[2].split(",")]
                 return ""
             with patch.object(pipeline, "needed", return_value=False), \
                     patch.object(pipeline, "各靶标优先级", return_value=(tag, {"HTR1A": self.node.RESAMPLE_PRIORITY + 1, "ASIC1A": 0})), \
+                    patch.object(pipeline, "名字到任务", side_effect=lambda 名称=None: 任务表 if 名称 is None else {n: 任务表[n] for n in 名称 if n in 任务表}), \
                     patch.object(pipeline, "hq", side_effect=假hq), \
-                    patch("af3任务.submit", return_value=900) as 提交:
+                    patch("af3任务.submit", return_value=等待名) as 提交:
                 替换 = pipeline.reprioritize_waiting()
-            self.assertEqual(替换, {700: 900})
+            self.assertEqual(替换, {等待名: 等待名})
             self.assertEqual(提交.call_count, 1)
             self.assertEqual(提交.call_args.kwargs["priority"], self.node.RESAMPLE_PRIORITY + 1)
             self.assertIn(("job", "cancel", "700"), 调用)
             self.assertNotIn(("job", "cancel", "701"), 调用)
             状态 = pipeline.read_state(sequence)
-            self.assertEqual(状态["gpu_ids"], [900])
-            self.assertEqual(状态["gpu_replaced"], {"700": 900})
+            self.assertEqual(状态["submitted_names"], [等待名])  # 名称不变，不保存编号替换链
+            self.assertNotIn("name_replaced", 状态)
             self.assertEqual(状态["gpu_pending"][0]["priority"], self.node.RESAMPLE_PRIORITY + 1)
-            self.assertEqual(pipeline.read_state(运行序列)["gpu_ids"], [701])
-            with patch.object(pipeline, "advance_pending", return_value={}):
-                self.assertEqual(pipeline.resolve_ids([700]), [900])
-                状态["gpu_replaced"]["900"] = 950
-                pipeline.write_state(sequence, 状态)
-                self.assertEqual(pipeline.resolve_ids([700]), [950])
+            self.assertEqual(pipeline.read_state(self.common.FIXED_A + "RUNNINGPEP")["submitted_names"], [运行名])
 
     def test_重复任务号去重查询且只重提一次(self):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
             sequence = self.common.SEQ_202
             tag = self.db.resolve_tag(sequence[len(self.common.FIXED_A):])
-            请求 = {"json_path": f"/tmp/{tag}_htr1a.json", "env": {}, "task_root": "/tmp/tasks", "priority": 0, "gpus": 1, "name": f"{tag}_htr1a"}
-            pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 500, "gpu_pending": [dict(请求), dict(请求)], "gpu_ids": [700, 700]})
+            名称 = f"{tag}_htr1a"
+            请求 = {"json_path": f"/tmp/{名称}.json", "env": {}, "task_root": "/tmp/tasks", "priority": 0, "gpus": 1, "name": 名称}
+            pipeline.write_state(sequence, {"sequence": sequence, "msa_name": "msa_a", "gpu_pending": [dict(请求)], "submitted_names": [名称]})
             调用 = []
             def 假hq(*参数, **关键字):
                 调用.append(参数)
-                if 参数[:2] == ("job", "info"):
-                    self.assertEqual(参数[2], "700")
-                    return [{"info": {"id": 700, "task_stats": {"waiting": 1}}}]
                 return ""
             with patch.object(pipeline, "needed", return_value=False), \
                     patch.object(pipeline, "各靶标优先级", return_value=(tag, {"HTR1A": self.node.RESAMPLE_PRIORITY + 1, "ASIC1A": 0})), \
+                    patch.object(pipeline, "名字到任务", return_value={名称: {"id": 700, "name": 名称, "task_stats": {"waiting": 1}}}), \
                     patch.object(pipeline, "hq", side_effect=假hq), \
-                    patch("af3任务.submit", return_value=900) as 提交:
+                    patch("af3任务.submit", return_value=名称) as 提交:
                 替换 = pipeline.reprioritize_waiting()
-            self.assertEqual(替换, {700: 900})
+            self.assertEqual(替换, {名称: 名称})
             self.assertEqual(提交.call_count, 1)
             self.assertEqual(调用.count(("job", "cancel", "700")), 1)
-            状态 = pipeline.read_state(sequence)
-            self.assertEqual(状态["gpu_ids"], [900, 900])
-            self.assertTrue(all(请求["priority"] == self.node.RESAMPLE_PRIORITY + 1 for 请求 in 状态["gpu_pending"][:1]))
+            self.assertEqual(pipeline.read_state(sequence)["gpu_pending"][0]["priority"], self.node.RESAMPLE_PRIORITY + 1)
 
     def test_HQ日志重置后丢失任务重新放行且已有分不重算(self):
+        self.node.load_hq_adapter()
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
             sequence = self.common.SEQ_202
@@ -985,78 +1024,148 @@ class FourTargetTests(unittest.TestCase):
             htr_path = Path(directory) / f"{tag}_htr1a.json"
             htr_path.write_text("{}")
             htr = {"json_path": str(htr_path), "env": {}, "task_root": "/tmp/t", "priority": 0, "gpus": 1, "name": f"{tag}_htr1a"}
-            asic = dict(htr, json_path=str(Path(directory) / f"{tag}_asic1a.json"), name=f"{tag}_asic1a")
+            asic = dict(htr, name=f"{tag}_asic1a")
             失效 = dict(htr, json_path=str(Path(directory) / "已清理.json"), name=f"{tag}_htr1a_s9")
             补采 = dict(htr, priority=21, name=f"{tag}_asic1a_s42")
-            pipeline.write_state(sequence, {"sequence": sequence, "msa_job": 500, "gpu_pending": [htr, asic, 失效, 补采], "gpu_ids": [900, 901, 902, 903], "gpu_replaced": {"800": 900}})
-            with patch.object(pipeline, "hq", return_value=[{"id": 2, "task_stats": {"running": 1}}]), \
+            在途 = dict(htr, priority=24, name=f"{tag}_asic1a_s43")
+            requests = [htr, asic, 失效, 补采, 在途]
+            pipeline.write_state(sequence, {"sequence": sequence, "msa_name": pipeline._msa_name(sequence),
+                                            "gpu_pending": requests, "submitted_names": [request["name"] for request in requests]})
+            jobs = [{"id": 2, "name": 在途["name"], "task_stats": {"running": 1}}]
+            with patch.object(pipeline, "hq", return_value=jobs) as 查询, \
+                    patch.object(pipeline, "needed", return_value=False), \
                     patch("小肽数据库.load_database", return_value={tag: {"iptm_asic1a": 0.5}}), \
                     patch("小肽数据库.load_sequence_registry", return_value={tag: {"var": sequence[len(self.common.FIXED_A):], "peptide": sequence}}), \
-                    patch("小肽数据库.find_summary", return_value=False):
-                released = pipeline.requeue_lost()
-            self.assertEqual(released, 1)
+                    patch("小肽数据库.find_summary", return_value=False), \
+                    patch("af3任务.submit") as 提交:
+                pipeline.advance_pending()
+            查询.assert_called_once_with("job", "list", "--all")
+            self.assertEqual([调用.kwargs["name"] for 调用 in 提交.call_args_list], [htr["name"], 补采["name"]])
             状态 = pipeline.read_state(sequence)
-            self.assertNotIn("gpu_ids", 状态)
-            self.assertNotIn("gpu_replaced", 状态)
-            self.assertEqual([请求["name"] for 请求 in 状态["gpu_pending"]], [f"{tag}_htr1a", f"{tag}_asic1a_s42"])
-            self.assertEqual(状态["gpu_pending"][0]["priority"], self.node.RESAMPLE_PRIORITY + 1)
-            self.assertEqual(状态["gpu_pending"][1]["priority"], 21)
+            self.assertEqual(状态["submitted_names"], [在途["name"], htr["name"], 补采["name"]])
+            self.assertEqual({request["name"]: request["priority"] for request in 状态["gpu_pending"]},
+                             {htr["name"]: self.node.RESAMPLE_PRIORITY + 1, 补采["name"]: 21, 在途["name"]: 24})
 
-    def test_MSA丢失置休眠不得一次性全部重提(self):
+    def test_离线重建MSA状态保留待算种子(self):
+        self.node.load_hq_adapter()
+        import MSA预处理 as pipeline
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
+            root = Path(directory)
+            sequence = self.common.SEQ_202
+            tag = self.db.resolve_tag(self.common.ORIG_TAIL)
+            base_name = f"{tag}_htr1a"
+            seed_name = f"{base_name}_s42"
+            seed_path = root / "renamed.json"
+            seed_path.write_text(json.dumps({"name": seed_name, "modelSeeds": [42],
+                                            "sequences": [{"protein": {"id": "A", "sequence": sequence}}]}),
+                                 encoding="utf-8")
+            base = {"name": base_name, "json_path": str(root / "base.json"), "priority": 20}
+            run_env = {"AF3_OUT_DIR": str(root / "results"), "PEPOPT_MSA_CACHE": str(root / "cache")}
+            seed = dict(base, name=seed_name, json_path=str(seed_path), priority=29, task_root=str(root / "old_tasks"), env=dict(run_env, SLURM_JOB_ID="42", TASKCTL_HQ="/tmp/old-hq"))
+            absent = dict(base, name=f"{base_name}_s43")
+            冻结名 = f"{base_name}_s44"
+            冻结副本 = Path(seed["task_root"]) / 冻结名 / f"{冻结名}.json"
+            冻结副本.parent.mkdir(parents=True)
+            冻结数据 = json.loads(seed_path.read_text(encoding="utf-8"))
+            冻结副本.write_text(json.dumps(dict(冻结数据, name=冻结名, modelSeeds=[44])), encoding="utf-8")
+            待恢复 = dict(seed, name=冻结名, json_path=str(root / "removed.json"))
+            old = {"sequence": sequence, "msa_job": 42, "gpu_ids": [1, 2],
+                   "gpu_pending": [base, seed, dict(seed, priority=25), absent, 待恢复]}
+            pipeline.write_state(sequence, old)
+            source_file = pipeline.state_path(sequence)
+            destination = root / "staged"
+            安装目录 = root / "installed"
+            with patch.object(self.db, "load_database", return_value={tag: {"iptm_htr1a": 0.6}}), \
+                    patch.object(pipeline, "hq", side_effect=AssertionError("离线转换不访问 HQ")):
+                counts = pipeline.rebuild_state(source_file.parent, destination, installed_root=安装目录)
+                with self.assertRaises(FileExistsError):
+                    pipeline.rebuild_state(source_file.parent, destination)
+            destination.rename(安装目录)
+            migrated = json.loads((安装目录 / source_file.name).read_text(encoding="utf-8"))
+            migrated_input = 安装目录 / "inputs" / f"{seed_name}.json"
+            self.assertEqual(migrated_input.read_bytes(), seed_path.read_bytes())
+            迁移副本 = 安装目录 / "inputs" / f"{冻结名}.json"
+            self.assertEqual(迁移副本.read_bytes(), 冻结副本.read_bytes())
+            seed_path.unlink()
+            self.assertTrue(migrated_input.is_file())
+            expected = dict(seed, json_path=str(migrated_input), task_root=str(安装目录 / "gpu_tasks"), env=run_env)
+            self.assertEqual(migrated, {"sequence": sequence, "msa_name": pipeline._msa_name(sequence), "gpu_pending": [expected, dict(expected, name=冻结名, json_path=str(迁移副本))], "submitted_names": []})
+            self.assertEqual(counts, dict(states=1, requests=2, completed=1, inactive=0, missing_inputs=1, missing_seed_inputs=1, recovered_inputs=1))
+            self.assertEqual(pipeline.read_state(sequence), old)
+
+    def test_MSA状态和HQ使用同一中间层目录(self):
+        self.node.load_hq_adapter()
+        import MSA预处理 as pipeline
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_HOME": directory, "PEPOPT_DB_ROOT": str(Path(directory) / "other")}, clear=True):
+            root = Path(directory) / "运行状态"
+            self.assertEqual(pipeline._state_root(), root / "msa_pipeline")
+            with patch.object(pipeline.subprocess, "run", return_value=Mock(returncode=0, stdout="[]")) as query:
+                self.assertEqual(pipeline.hq("job", "list", "--all"), [])
+            self.assertEqual(query.call_args.kwargs["env"]["HQ_SERVER_DIR"], str(root / "server"))
+
+    def test_MSA丢失保留名称和请求且不直接重提(self):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
-            for i in range(5):
-                seq = self.common.FIXED_A + f"DORMANT{i}"
-                pipeline.write_state(seq, {"sequence": seq, "msa_job": 900 + i, "gpu_pending": [{"json_path": "/tmp/x.json", "env": {}, "task_root": "/tmp/t", "priority": 118, "gpus": 1, "name": f"s{i}_htr1a"}]})
+            states = {}
+            for index in range(5):
+                seq = self.common.FIXED_A + f"DORMANT{index}"
+                states[seq] = {"sequence": seq, "msa_name": pipeline._msa_name(seq), "gpu_pending": [{"name": f"s{index}_htr1a"}]}
+                pipeline.write_state(seq, states[seq])
             with patch.object(pipeline.cache, "load", return_value=None), \
                     patch.object(pipeline, "hq", return_value=[]), \
                     patch.object(pipeline, "submit_msa") as 提交:
-                self.assertEqual(pipeline.advance_pending(), {})
+                self.assertEqual(pipeline.advance_pending(), [])
             提交.assert_not_called()
-            for i in range(5):
-                self.assertIsNone(pipeline.read_state(self.common.FIXED_A + f"DORMANT{i}")["msa_job"])
+            for seq, state in states.items():
+                self.assertEqual(pipeline.read_state(seq), state)
 
     def test_休眠MSA按节点水位逐条恢复(self):
+        self.node.load_hq_adapter()
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
-            for i in range(5):
-                seq = self.common.FIXED_A + f"DORMANT{i}"
-                pipeline.write_state(seq, {"sequence": seq, "msa_job": None, "gpu_pending": [{"json_path": "/tmp/x.json", "env": {}, "task_root": "/tmp/t", "priority": 118, "gpus": 1, "name": f"s{i}_htr1a"}]})
+            path = Path(directory) / "input.json"
+            path.write_text("{}", encoding="utf-8")
+            jobs = []
+            for index in range(5):
+                seq = self.common.FIXED_A + f"DORMANT{index}"
+                old_name = f"s{index}_htr1a_s2"
+                request = {"json_path": str(path), "priority": 118, "name": f"s{index}_htr1a_s3"}
+                pipeline.write_state(seq, {"sequence": seq, "msa_name": pipeline._msa_name(seq),
+                                            "gpu_pending": [dict(request, name=old_name, priority=999), request],
+                                            "submitted_names": [old_name]})
+                jobs.append({"id": index + 1, "name": old_name, "task_stats": {"finished": 1}})
             workers = [{"id": 1, "ended": None, "configuration": {"hostname": "node1"}}, {"id": 2, "ended": None, "configuration": {"hostname": "node2"}}]
             已提交 = []
-            def 提交(seq, *args):
-                已提交.append(seq)
-                state = pipeline.read_state(seq)
-                state["msa_job"] = 700 + len(已提交)
-                pipeline.write_state(seq, state)
-                return state["msa_job"]
+            def 提交(seq, task_root, priority):
+                已提交.append((seq, priority))
+                return pipeline._msa_name(seq)
             with patch.object(pipeline.cache, "load", return_value=None), \
                     patch.object(pipeline, "hq", return_value=workers), \
                     patch.object(pipeline, "submit_msa", side_effect=提交), \
                     patch("小肽数据库.load_sequence_registry", return_value={}), \
                     patch("小肽数据库.load_database", return_value={}), \
-                    patch("小肽优化_无限.attempted_vars", return_value=set()), \
-                    patch("os.path.isfile", return_value=True):
-                pipeline.ensure_prefetch(jobs=[], picker=lambda n: [])
+                    patch("小肽优化_无限.attempted_vars", return_value=set()):
+                pipeline.ensure_prefetch(jobs=jobs, picker=lambda count: [])
             self.assertEqual(len(已提交), 4)  # 2 节点水位=2×2=4
+            self.assertTrue(all(priority == 118 for _, priority in 已提交))
 
     def test_已提交GPU任务的序列不再占预取水位(self):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
-            # 两条序列的 GPU 任务已提交（完成/在跑），按新口径不占水位 → 应继续预取新序列
             已提交序列 = self.common.FIXED_A + "DONETARGET1"
             在跑序列 = self.common.FIXED_A + "RUNTARGET2"
-            pipeline.write_state(已提交序列, {"sequence": 已提交序列, "msa_job": 10, "gpu_pending": [{"json_path": "/tmp/a.json", "env": {}, "task_root": "/tmp/t", "priority": 23, "gpus": 1, "name": "sD1_htr1a"}]})
-            pipeline.write_state(在跑序列, {"sequence": 在跑序列, "msa_job": 11, "gpu_pending": [{"json_path": "/tmp/b.json", "env": {}, "task_root": "/tmp/t", "priority": 23, "gpus": 1, "name": "sR2_htr1a"}]})
+            pipeline.write_state(已提交序列, {"sequence": 已提交序列, "msa_name": pipeline._msa_name(已提交序列), "gpu_pending": [{"json_path": "/tmp/a.json", "env": {}, "task_root": "/tmp/t", "priority": 23, "gpus": 1, "name": "sd1_htr1a"}]})
+            pipeline.write_state(在跑序列, {"sequence": 在跑序列, "msa_name": pipeline._msa_name(在跑序列), "gpu_pending": [{"json_path": "/tmp/b.json", "env": {}, "task_root": "/tmp/t", "priority": 23, "gpus": 1, "name": "sr2_htr1a"}]})
             workers = [{"id": 1, "ended": None, "configuration": {"hostname": "node1"}}, {"id": 2, "ended": None, "configuration": {"hostname": "node2"}}]
-            jobs = [{"id": 5, "name": "sD1_htr1a", "task_stats": {"finished": 1}}, {"id": 6, "name": "sR2_htr1a", "task_stats": {"running": 1}}]
+            jobs = [{"id": 5, "name": "sd1_htr1a", "task_stats": {"finished": 1}}, {"id": 6, "name": "sr2_htr1a", "task_stats": {"running": 1}}]
             def 假hq(*参数, **关键字):
                 return workers if 参数[0] == "worker" else []
             提交 = []
             def 假提交(seq, *args):
                 提交.append(seq)
-                pipeline.write_state(seq, {"sequence": seq, "msa_job": 700 + len(提交)})
-                return 700 + len(提交)
+                return pipeline._msa_name(seq)
             with patch.object(pipeline.cache, "load", return_value=None), \
                     patch.object(pipeline, "hq", side_effect=假hq), \
                     patch.object(pipeline, "submit_msa", side_effect=假提交), \
@@ -1064,26 +1173,34 @@ class FourTargetTests(unittest.TestCase):
                     patch("小肽数据库.load_database", return_value={}), \
                     patch("小肽优化_无限.attempted_vars", return_value=set()), \
                     patch("os.path.isfile", return_value=True):
-                pipeline.ensure_prefetch(jobs=jobs, picker=lambda n: [])
-            # 两条已提交序列不占名额，MSA 在途的才补（此处无在途，故不新增 MSA，但可供应为空）
+                picker = Mock(return_value=[])
+                pipeline.ensure_prefetch(jobs=jobs, picker=picker)
             self.assertEqual(提交, [])
+            picker.assert_called_once_with(4)
 
     def test_MSA旧号撞新任务按名字识别不误认(self):
         import MSA预处理 as pipeline
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
             seq = self.common.SEQ_202
-            pipeline.write_state(seq, {"sequence": seq, "msa_job": 3, "gpu_pending": [{"json_path": "/tmp/x.json", "env": {}, "task_root": "/tmp/t", "priority": 118, "gpus": 1, "name": "s_htr1a"}]})
-            撞号 = [{"info": {"id": 3, "name": "s49339db8_asic1a_s7016", "task_stats": {"running": 1}}}]
+            name = pipeline._msa_name(seq)
+            pipeline.write_state(seq, {"sequence": seq, "msa_name": name, "gpu_pending": [{"json_path": "/tmp/x.json", "env": {}, "task_root": "/tmp/t", "priority": 118, "gpus": 1, "name": "s_htr1a"}]})
+            撞号 = [{"id": 3, "name": "unrelated", "task_stats": {"running": 1}}]
             def 假hq(*参数, **关键字):
                 if 参数[:2] == ("job", "list"):
-                    return [{"id": 3, "name": "s49339db8_asic1a_s7016", "task_stats": {"running": 1}}]
-                return 撞号
+                    return 撞号
+                self.assertEqual(参数, ("worker", "list"))
+                return [{"id": 1, "ended": None, "configuration": {"hostname": "node1"}}]
             with patch.object(pipeline.cache, "load", return_value=None), \
                     patch.object(pipeline, "hq", side_effect=假hq), \
-                    patch.object(pipeline, "submit_msa") as 提交:
-                pipeline.advance_pending()
-            提交.assert_not_called()
-            self.assertIsNone(pipeline.read_state(seq)["msa_job"])
+                    patch.object(pipeline, "submit_msa", return_value=name) as 提交, \
+                    patch("小肽数据库.load_sequence_registry", return_value={}), \
+                    patch("小肽数据库.load_database", return_value={}), \
+                    patch("os.path.isfile", return_value=True):
+                self.assertEqual(pipeline.advance_pending({"s_htr1a"}), [])
+                提交.assert_not_called()
+                pipeline.ensure_prefetch(jobs=撞号, picker=lambda count: [])
+            提交.assert_called_once_with(seq, str(pipeline._state_root()).replace(str(pipeline._state_root()), str(Path(directory) / "msa_pipeline")), 118)
+            self.assertEqual(pipeline.read_state(seq)["msa_name"], name)
 
     def test_已有长驻排队仍会调用逐档补齐入口(self):
         with patch.object(self.loc, "PREFLIGHT_OK", True), patch.object(self.loc, "loop_job_active", return_value=["old-large"]), patch.object(self.loc, "逐档启动循环", return_value={"plan": [{"gpu_memory": 40}]}) as 启动:
@@ -1255,36 +1372,37 @@ class FourTargetTests(unittest.TestCase):
         适配器 = self.node.load_hq_adapter()
         with tempfile.TemporaryDirectory() as directory:
             bundle = Path(directory)
-            (bundle / "s000_asic1a.json").write_text("{}")
-            (bundle / "s000_htr1a_s42.json").write_text("{}")
+            (bundle / "copied-base.json").write_text(json.dumps({"name": "s000_asic1a", "modelSeeds": [1]}))
+            (bundle / "copied-resample.json").write_text(json.dumps({"name": "s000_htr1a_s42", "modelSeeds": [42]}))
             初始队列 = [{"id": 7, "name": "s000_asic1a", "task_stats": {"running": 1}},
                         {"id": 8, "name": "s000_htr1a_s42", "task_stats": {"waiting": 1}}]
             重置后队列 = [{"id": 3, "name": "s000_asic1a", "task_stats": {"running": 1}}]
             提交记录 = []
             def 假提交(path, env, task_root, priority=0, **kwargs):
-                提交记录.append(Path(path).stem)
-                return 9
+                提交记录.append(kwargs["name"])
+                self.assertEqual(kwargs["name"], 适配器.prediction_name(path))
+                return kwargs["name"]
             with patch.object(self.node, "load_hq_adapter", return_value=适配器), \
                     patch.object(适配器, "queue_jobs", side_effect=[初始队列, 重置后队列]), \
                     patch.object(适配器, "submit", side_effect=假提交), \
-                    patch.object(适配器, "wait", side_effect=[适配器.任务丢失([7, 8]), None]) as 等待, \
+                    patch.object(适配器, "wait", side_effect=[适配器.任务丢失(["s000_asic1a", "s000_htr1a_s42"]), None]) as 等待, \
                     patch.object(self.db, "find_summary", return_value=False), \
                     patch.object(self.node, "_HQ_REFILL", None), \
                     patch.object(self.node, "build_runner_env", return_value={}):
                 self.assertEqual(self.node.run_af3_cycle_hq(str(bundle)), 0)
-            self.assertEqual(提交记录, ["s000_htr1a_s42"])  # 普通预测接管新号3，补采种子重提
-            self.assertEqual(等待.call_args_list[1].args[0], [3, 9])
+            self.assertEqual(提交记录, ["s000_htr1a_s42"])  # 普通预测按名接管，补采种子按名重提
+            self.assertEqual(等待.call_args_list[1].args[0], ["s000_asic1a", "s000_htr1a_s42"])
 
     def test_账本重置且结果已在盘上则不重提(self):
         适配器 = self.node.load_hq_adapter()
         with tempfile.TemporaryDirectory() as directory:
             bundle = Path(directory)
-            (bundle / "s000_asic1a.json").write_text("{}")
+            (bundle / "copied-base.json").write_text(json.dumps({"name": "s000_asic1a", "modelSeeds": [1]}))
             队列 = [{"id": 7, "name": "s000_asic1a", "task_stats": {"running": 1}}]
             with patch.object(self.node, "load_hq_adapter", return_value=适配器), \
                     patch.object(适配器, "queue_jobs", side_effect=[队列, []]), \
                     patch.object(适配器, "submit") as 提交, \
-                    patch.object(适配器, "wait", side_effect=[适配器.任务丢失([7]), None]), \
+                    patch.object(适配器, "wait", side_effect=[适配器.任务丢失(["s000_asic1a"]), None]), \
                     patch.object(self.db, "find_summary", return_value=True), \
                     patch.object(self.node, "_HQ_REFILL", None), \
                     patch.object(self.node, "build_runner_env", return_value={}):
@@ -1310,20 +1428,65 @@ class FourTargetTests(unittest.TestCase):
         with patch.object(adapter, "queue_jobs", side_effect=[running, finished]), \
                 patch.object(adapter, "任务事件流", return_value=iter([{"event": {"type": "task-finished", "job": 7, "task": 0}}])), \
                 patch("MSA预处理.ensure_prefetch", return_value=None), \
+                patch("MSA预处理.advance_pending"), \
                 patch.object(adapter.time, "sleep") as sleep:
-            adapter.wait([7], on_poll=callback, poll_seconds=1)
+            adapter.wait(["s000_htr1a"], on_poll=callback, poll_seconds=1)
             self.assertEqual(callback.call_count, 2)
             sleep.assert_not_called()
 
+    def test_GPU名称在MSA完成前可以等待(self):
+        adapter = self.node.load_hq_adapter()
+        import MSA预处理 as pipeline
+
+        sequence = "ACDEFGHIK"
+        previous_name = "sample_target_s1"
+        gpu_name = "sample_target_s2"
+        msa_name = pipeline._msa_name(sequence)
+        jobs = [{"id": 7, "name": msa_name, "task_stats": {"running": 1}},
+            {"id": 6, "name": previous_name, "task_stats": {"finished": 1}}]
+        cached = None
+
+        def events():
+            nonlocal cached
+            cached = {"unpairedMsa": "x", "pairedMsa": "x", "templates": []}
+            jobs[0]["task_stats"] = {"finished": 1}
+            yield {"event": {"type": "task-finished", "job": 7}}
+            self.assertEqual(jobs[-1]["name"], gpu_name)
+            jobs[-1]["task_stats"] = {"finished": 1}
+            yield {"event": {"type": "task-finished", "job": 8}}
+
+        def submit_gpu(*args, **kwargs):
+            self.assertEqual(kwargs["name"], gpu_name)
+            jobs.append({"id": 8, "name": gpu_name, "task_stats": {"waiting": 1}})
+            return gpu_name
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TASKCTL_STATE": directory}):
+            path = Path(directory) / "input.json"
+            path.write_text("{}", encoding="utf-8")
+            request = {"name": gpu_name, "json_path": str(path), "env": {}, "task_root": directory, "priority": 0}
+            pipeline.write_state(sequence, {"sequence": sequence, "msa_name": msa_name,
+                                            "gpu_pending": [dict(request, name=previous_name), request],
+                                            "submitted_names": [previous_name]})
+            with patch.object(pipeline.cache, "load", side_effect=lambda _: cached), \
+                    patch.object(pipeline, "hq", side_effect=lambda *args: list(jobs)), \
+                    patch.object(adapter, "queue_jobs", side_effect=lambda: list(jobs)), \
+                    patch.object(adapter, "任务事件流", side_effect=events), \
+                    patch.object(pipeline, "ensure_prefetch"), \
+                    patch("af3任务.submit", side_effect=submit_gpu) as submitted:
+                adapter.wait([gpu_name])
+                submitted.assert_called_once()
+                self.assertEqual(jobs[-1]["task_stats"], {"finished": 1})
+                self.assertEqual(pipeline.read_state(sequence)["submitted_names"], [previous_name, gpu_name])
+
     def test_全局非当前批次完成事件同样立即触发收割并忽略历史终态(self):
         适配器 = self.node.load_hq_adapter()
-        运行 = [{"id": 7, "task_stats": {"running": 1}}, {"id": 9, "task_stats": {"running": 1}}, {"id": 2, "is_open": False, "task_stats": {"finished": 1}}]
-        其他完成 = [运行[0], {"id": 9, "task_stats": {"finished": 1}}, 运行[2]]
-        全部完成 = [{"id": 7, "task_stats": {"finished": 1}}, *其他完成[1:]]
+        运行 = [{"id": 7, "name": "s000_htr1a", "task_stats": {"running": 1}}, {"id": 9, "name": "s001_htr1a", "task_stats": {"running": 1}}, {"id": 2, "name": "s002_htr1a", "is_open": False, "task_stats": {"finished": 1}}]
+        其他完成 = [运行[0], {"id": 9, "name": "s001_htr1a", "task_stats": {"finished": 1}}, 运行[2]]
+        全部完成 = [{"id": 7, "name": "s000_htr1a", "task_stats": {"finished": 1}}, *其他完成[1:]]
         事件 = [{"event": {"type": "task-finished", "job": 2}}, {"event": {"type": "worker-overview"}}, {"event": {"type": "task-finished", "job": 9}}, {"event": {"type": "task-finished", "job": 9}}, {"event": {"type": "task-finished", "job": 7}}]
         回调 = Mock()
         with patch.object(适配器, "queue_jobs", side_effect=[运行, 其他完成, 全部完成]) as 查询, patch.object(适配器, "任务事件流", return_value=iter(事件)), patch("MSA预处理.ensure_prefetch", return_value=None), patch.object(适配器.time, "sleep") as 休眠:
-            适配器.wait([7], on_poll=回调)
+            适配器.wait(["s000_htr1a"], on_poll=回调)
         self.assertEqual(查询.call_count, 3)
         self.assertEqual(回调.call_args_list[1].args[0], 其他完成)
         休眠.assert_not_called()
@@ -1331,9 +1494,9 @@ class FourTargetTests(unittest.TestCase):
     def test_事件流断开或server停止均报错且不回退轮询(self):
         适配器 = self.node.load_hq_adapter()
         for 事件 in ([], [{"event": {"type": "server-stop"}}]):
-            with self.subTest(事件=事件), patch.object(适配器, "queue_jobs", return_value=[{"id": 7, "task_stats": {"running": 1}}]) as 查询, patch.object(适配器, "任务事件流", return_value=iter(事件)), patch("MSA预处理.ensure_prefetch", return_value=None), patch.object(适配器.time, "sleep") as 休眠:
+            with self.subTest(事件=事件), patch.object(适配器, "queue_jobs", return_value=[{"id": 7, "name": "s000_htr1a", "task_stats": {"running": 1}}]) as 查询, patch.object(适配器, "任务事件流", return_value=iter(事件)), patch("MSA预处理.advance_pending"), patch("MSA预处理.ensure_prefetch", return_value=None), patch.object(适配器.time, "sleep") as 休眠:
                 with self.assertRaisesRegex(RuntimeError, "事件流|server 已停止"):
-                    适配器.wait([7])
+                    适配器.wait(["s000_htr1a"])
                 self.assertEqual(查询.call_count, 1)
                 休眠.assert_not_called()
 
@@ -1399,11 +1562,12 @@ class FourTargetTests(unittest.TestCase):
     def test_partial_hq_submission_fails_immediately(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "s000_htr1a.json").write_text("{}")
-            (root / "s000_bin1.json").write_text("{}")
+            for name in ("s000_htr1a", "s000_bin1"):
+                (root / f"{name}.json").write_text(json.dumps({"name": name, "modelSeeds": [1]}))
             adapter = Mock()
+            adapter.prediction_name = self.node.load_hq_adapter().prediction_name
             adapter.queue_jobs.return_value = []
-            adapter.submit.side_effect = [17, RuntimeError("rejected")]
+            adapter.submit.side_effect = ["s000_bin1", RuntimeError("rejected")]
             with patch.object(self.node, "load_hq_adapter", return_value=adapter):
                 with self.assertRaisesRegex(RuntimeError, "rejected"):
                     self.node.run_af3_cycle_hq(str(root))
@@ -1431,45 +1595,44 @@ class FourTargetTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("af3_resample_wait", ROOT / "af3适配" / "af3任务.py")
         adapter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(adapter)
-        with patch.object(adapter, "queue_jobs", return_value=[
-                {"id": 7, "task_stats": {"running": 1}}]), \
+        with patch.object(adapter, "queue_jobs", return_value=[{"id": 7, "name": "s000_htr1a", "task_stats": {"running": 1}}]), \
+            patch("MSA预处理.advance_pending"), \
                 patch("MSA预处理.ensure_prefetch", return_value=None), \
                 self.assertRaisesRegex(RuntimeError, "refill failed"):
-            adapter.wait([7], on_poll=Mock(side_effect=RuntimeError("refill failed")))
+            adapter.wait(["s000_htr1a"], on_poll=Mock(side_effect=RuntimeError("refill failed")))
 
     def test_hq_failed_or_missing_task_is_not_success(self):
         spec = importlib.util.spec_from_file_location("af3_strict_wait", ROOT / "af3适配" / "af3任务.py")
         adapter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(adapter)
         for state in ("failed", "canceled", "aborted", "unknown"):
-            with self.subTest(state=state), \
-                    patch.object(adapter, "queue_jobs", return_value=[
-                        {"id": 7, "task_stats": {state: 1}}]), \
-                    self.assertRaises(RuntimeError):
-                adapter.wait([7])
-        with patch.object(adapter, "queue_jobs", return_value=[]), \
-                self.assertRaisesRegex(RuntimeError, "缺少"):
-            adapter.wait([7])
+            with self.subTest(state=state), patch.object(adapter, "queue_jobs", return_value=[{"id": 7, "name": "s000_htr1a", "task_stats": {state: 1}}]), patch("MSA预处理.advance_pending"), patch("MSA预处理.ensure_prefetch", return_value=None), self.assertRaisesRegex(RuntimeError, "未成功完成|状态异常"):
+                adapter.wait(["s000_htr1a"])
+        with patch.object(adapter, "queue_jobs", return_value=[{"id": 7, "name": "s001_htr1a", "task_stats": {"finished": 1}}]), patch("MSA预处理.advance_pending"), self.assertRaises(adapter.任务丢失) as 错误:
+            adapter.wait(["s000_htr1a"])
+        self.assertEqual(错误.exception.missing, ["s000_htr1a"])
 
     def test_hq_submission_propagates_per_task_priorities(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             names = ["s000_htr1a", "s001_htr1a", "s002_htr1a"]
-            for name in names:
-                (root / f"{name}.json").write_text("{}")
+            for index, name in enumerate([*names, names[0]]):
+                (root / f"input-{index}.json").write_text(json.dumps({"name": name, "modelSeeds": [1]}))
             priorities = {names[1]: self.node.resample_priority(4),
                           names[2]: self.node.resample_priority(1)}
             adapter = Mock()
+            adapter.prediction_name = self.node.load_hq_adapter().prediction_name
             adapter.queue_jobs.return_value = []
-            adapter.submit.side_effect = [17, 18, 19]
+            ordered_names = [names[1], names[2], names[0]]
+            adapter.submit.side_effect = ordered_names
             with patch.object(self.node, "load_hq_adapter", return_value=adapter):
                 self.node.run_af3_cycle(str(root), priority=priorities)
+            adapter.wait.assert_called_once_with(ordered_names, on_poll=self.node._HQ_REFILL)
             self.assertEqual([call.kwargs["priority"]
                               for call in adapter.submit.call_args_list],
                              [priorities[names[1]], priorities[names[2]], 0])
-            self.assertEqual([Path(call.args[0]).stem
-                              for call in adapter.submit.call_args_list],
-                             [names[1], names[2], names[0]])
+            self.assertEqual([call.kwargs["name"] for call in adapter.submit.call_args_list],
+                             ordered_names)
 
     def test_resample_consolidation_passes_sample_deficits(self):
         module = self.inf.seq_sample
@@ -1495,17 +1658,23 @@ class FourTargetTests(unittest.TestCase):
         sampler.assert_called_once_with(["s000", "s002"], n={"s000": 3, "s002": 2})
 
     def test_resample_job_labels_use_each_records_sample_deficit(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PEPOPT_DB_ROOT": directory}):
             rows = {tag: {"peptide": self.common.SEQ_202} for tag in ("s000", "s001")}
             factors = ({"HTR1A": [0.5]}, {"ASIC1A": 0.5})
-            with patch.object(self.db, "load_database", return_value=rows), \
+            timestamp = time.time()
+            with patch.object(self.node.time, "time", return_value=timestamp), \
+                    patch.object(self.db, "load_database", return_value=rows), \
                     patch.object(self.db, "results_dir", return_value=directory), \
                     patch.object(self.node.seq_sample, "collect_product_factors", return_value=factors), \
                     patch.object(self.db, "extract_sample_iptms", return_value=[0.6]), \
                     patch.object(self.node, "run_af3_cycle", return_value=0) as run:
-                result = self.node.make_resample_fn(time.time() + 86400)(
-                    ["s000", "s001"], n={"s000": 7, "s001": 1})
+                for _ in range(2):
+                    result = self.node.make_resample_fn(timestamp + 86400)(
+                        ["s000", "s001"], n={"s000": 7, "s001": 1})
             self.assertEqual(set(result), {"s000", "s001"})
+            first_labels, second_labels = [call.kwargs["priority"] for call in run.call_args_list]
+            self.assertEqual({name.rsplit("_s", 1)[1] for name in first_labels}, {"100002"})
+            self.assertEqual({name.rsplit("_s", 1)[1] for name in second_labels}, {"100003"})
             labels = run.call_args.kwargs["priority"]
             self.assertEqual({name.split("_", 1)[0]: value for name, value in labels.items()},
                              {"s000": self.node.resample_priority(7),

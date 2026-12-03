@@ -5,15 +5,17 @@ af3任务.py — 把 AF3 预测任务接入任务中间层（HyperQueue）
 职责：把「一个 AF3 输入 JSON」变成「一个可随时添加/取消的 HQ 任务」：
   1. 任务目录：JSON 副本 + **冻结的** AF3打包推理.sh 快照 + `_启动器.sh`（快照使长驻作业与仓库后续改动彻底解耦，与 小肽优化_节点内 既有设计一致：bash 边读边执行，编辑器原地截断重写会让执行错位）。
   2. 启动器在任务**开始时**内嵌 MSA（查 msa缓存，命中即免搜索，特征逐字节等价于现场搜索），**结束时**把本任务产出的 _data.json 收割回缓存——于是同批后续任务自动复用前序任务算出的肽链 MSA（自愈）。
-  3. 经 任务控制.sh 提交（gpus=1，优先级可调），返回 HQ job id。
+    3. 经 任务控制.sh 提交（gpus=1，优先级可调），返回预测任务名称。
 
-任务粒度：一任务 = 一条（序列×靶标）预测 = 一个 AF3 JSON，与 HQ 的一任务一job语义对齐 → 取消即精确取消单个预测。
+任务粒度：一任务 = 一条（可变序列、靶标、随机种子）预测 = 一个 AF3 JSON。
 
 用法（库）：
-    from af3任务 import submit_all，wait ids = submit_all(jsons, env, task_root, priority=0) wait(ids)
+        from af3任务 import submit_all, wait
+        names = submit_all(jsons, env, task_root, priority=0)
+        wait(names)
 用法（命令行）：
     python3 af3任务.py submit --env-json <env.json> [--priority 0] <任务.json……>
-    python3 af3任务.py wait <job_id……>
+        python3 af3任务.py wait <任务名称……>
 """
 
 import glob
@@ -60,12 +62,17 @@ def _sh_quote(s: str) -> str:
     return "'" + str(s).replace("'", "'\\''") + "'"
 
 
+def 运行配置(env):
+    """提取可随预测请求保存的配置，运行时环境由 worker 继承。"""
+    return {key: value for key, value in env.items() if re.fullmatch(r"AF3_[A-Z0-9_]+", key) or key in ("PEPOPT_MSA_CACHE", "PEPOPT_COMPILE_CACHE")}
+
+
 def gen_task(json_path: str, env: dict, task_root: str) -> str:
     """为单个 AF3 JSON 生成自包含任务目录；返回任务目录路径。
 
     env：AF3_* 环境变量字典（即 小肽优化_节点内.build_runner_env() 的产物）；其中 AF3_BUNDLE_DIR 会被任务目录覆盖，其余原样烧进启动器。
     """
-    name = os.path.splitext(os.path.basename(json_path))[0]
+    name = prediction_name(json_path)
     tdir = os.path.join(task_root, name)
     os.makedirs(tdir, exist_ok=True)
 
@@ -83,7 +90,7 @@ def gen_task(json_path: str, env: dict, task_root: str) -> str:
     shutil.copyfile(os.path.join(HERE, "编译缓存.py"), cache_snap)
     msa_snap = os.path.join(tdir, "_msa缓存快照.py")
     shutil.copyfile(MSA_CACHE, msa_snap)
-    env = dict(env)
+    env = 运行配置(env)
     env["AF3_COMPILE_CACHE_CONFIG"] = cache_snap
     env["AF3_MSA_CACHE"] = msa_snap
 
@@ -144,28 +151,6 @@ def waiting_target_counts(jobs, targets):
     return counts
 
 
-def pending_jobs():
-    """HQ 中尚未终态的任务：{name: job_id}。
-
-    为什么必须有它：提交前只看磁盘有无 summary（drain_backlog / prepare_cycle）是不够的。
-    编排进程被 restart-service 杀掉时，它已提交的任务**仍在 HQ 队列里继续跑**，
-    新进程扫磁盘会发现它们“未完成”而重新提交 → 同一个预测算两遍（单卡下翻倍工时）。
-    故提交前先拿这份名单，命中的直接接管其 job id 去等，而非重提。
-
-    终态判据：task_stats 的 running+waiting 为零（HQ 0.27 的 json 输出**无 state 字段**，
-    实测字段为 id/name/is_open/task_count/task_stats；is_open 恒为 False，不得用作判据）。
-    查询失败直接报错，不能把未知状态当作空队列重提。"""
-    jobs = queue_jobs()
-    out = {}
-    for j in jobs:
-        ts = j.get("task_stats") or {}
-        if (ts.get("running") or 0) + (ts.get("waiting") or 0) > 0:
-            name = j.get("name")
-            if name:
-                out[name] = j.get("id")
-    return out
-
-
 COMPILATION_BUCKETS = (256, 512, 768, 1024, 1280, 1536, 2048,
                        2560, 3072, 3584, 4096, 4608, 5120)
 
@@ -216,19 +201,51 @@ def 默认CPU数():
     return 归一CPU数(os.environ.get("PEPOPT_AF3_CPUS", "1"))
 
 
+def prediction_name(json_path):
+    """读取以已注册序列标签、靶标和单个种子组成的预测任务名。"""
+    with open(json_path, encoding="utf-8") as stream:
+        payload = json.load(stream)
+    name = payload.get("name")
+    seeds = payload.get("modelSeeds")
+    if not isinstance(seeds, list) or len(seeds) != 1 or type(seeds[0]) is not int or seeds[0] < 0:
+        raise ValueError(f"{json_path} 必须为单种子预测声明一个非负整数 modelSeeds")
+    parts = re.fullmatch(r"([a-z0-9]+_[a-z0-9]+)(?:_s[0-9]+)?", name) if isinstance(name, str) else None
+    if parts is None:
+        raise ValueError(f"{json_path} 的预测任务名称无效")
+    seed = seeds[0]
+    base = parts.group(1)
+    expected = base if seed == 1 else f"{base}_s{seed}"
+    if name != expected:
+        raise ValueError(f"{json_path} 的任务名称与随机种子不一致，应为 {expected}")
+    return expected
+
+
 def submit(json_path: str, env: dict, task_root: str, priority: int = 0,
-           gpus: int = 1, cpus: int = None, name: str = None, allow_msa: bool = True) -> int:
-    """首次小肽先完成 CPU MSA，再提交 GPU 推理；缓存齐全时直接推理。"""
-    name = name or os.path.splitext(os.path.basename(json_path))[0]
+           gpus: int = 1, cpus: int = None, name: str = None, allow_msa: bool = True) -> str:
+    """按任务名提交一个 AF3 预测，返回其唯一标识。
+
+    已有同名任务直接接管；缓存缺失时只登记 GPU 请求并提交 CPU MSA。
+    缓存就绪后由 MSA预处理.advance_pending 提交真正的 GPU 推理。"""
+    input_name = prediction_name(json_path)
+    if name is not None and name != input_name:
+        raise ValueError(f"提交名称 {name} 与输入任务名称 {input_name} 不一致")
+    name = input_name
     msa_enabled = os.environ.get("PEPOPT_MSA_PIPELINE", "1").lower() not in ("0", "false", "off")
     if gpus and allow_msa and msa_enabled:
         import MSA预处理 as pipeline
-        if pipeline.needed(pipeline.peptide(json_path)) or pipeline.read_state(pipeline.peptide(json_path)).get("msa_job") is not None:
-            existing = pipeline.register_gpu(json_path, env, task_root, priority, gpus, name)
-            if existing is not None:
-                return existing
-    if gpus and allow_msa and msa_enabled:
-        import MSA预处理 as pipeline
+        同名 = pipeline.名字到任务([name]).get(name)
+        if 同名 is not None:
+            return name  # 提交、重提和接管一律以任务名为准，不依赖 HQ 数字编号
+        state = pipeline.read_state(pipeline.peptide(json_path))
+        if state.get("gpu_pending"):
+            pipeline.register_gpu(json_path, env, task_root, priority, gpus, name)
+            return name
+        if state.get("msa_name") is not None:
+            pipeline.register_gpu(json_path, env, task_root, priority, gpus, name)
+            return name  # MSA 已提交，新增靶标只补请求，不重复提交预处理
+        if pipeline.needed(pipeline.peptide(json_path)):
+            pipeline.register_gpu(json_path, env, task_root, priority, gpus, name)
+            return name  # 缓存缺失：提交 CPU MSA，不在 GPU 上搜索
         if pipeline.needed(pipeline.peptide(json_path)):
             raise RuntimeError(f"{name} 的小肽 MSA 尚未就绪，禁止占 GPU 现场搜索")
     tdir = gen_task(json_path, env, task_root)
@@ -244,19 +261,16 @@ def submit(json_path: str, env: dict, task_root: str, priority: int = 0,
     m = re.search(r"ID=(\d+)", r.stdout)
     if r.returncode or not m:
         raise RuntimeError(f"提交失败：{r.stdout}{r.stderr}")
-    return int(m.group(1))
+    return name
 
 
 def submit_all(jsons, env: dict, task_root: str, priority: int = 0,
                gpus: int = 1, cpus: int = None):
-    """批量提交；返回 job id 列表。
+    """批量提交，返回任务名称列表。
 
     按文件名排序，同序列的靶标相邻入队。首个错误立即抛出；已提交任务继续运行，禁止直跑回退。"""
-    ids = []
-    for jp in sorted(jsons):
-        ids.append(submit(jp, env, task_root, priority=priority,
-                          gpus=gpus, cpus=cpus))
-    return ids
+    return [submit(json_path, env, task_root, priority=priority, gpus=gpus, cpus=cpus)
+            for json_path in sorted(jsons)]
 
 
 def 需要刷新队列(事件):
@@ -293,30 +307,31 @@ def 任务事件流():
 
 
 class 任务丢失(RuntimeError):
-    """HQ 账本重置（server 重启）导致待等待任务号消失；携带丢失号供上游按名接管/重提。"""
+    """当前 HQ 队列缺少请求的任务，携带任务名供编排恢复。"""
 
     def __init__(self, missing):
-        self.missing = sorted(int(编号) for 编号 in missing)
+        self.missing = sorted(missing)
         super().__init__(f"HQ 队列缺少待等待任务：{self.missing}")
 
 
-def wait(ids, on_poll=None, poll_seconds=15):
-    """等待完整 AF3；CPU MSA 完成后替换成真实 GPU 任务，不提前返回成功。"""
+def wait(names, on_poll=None, poll_seconds=15):
+    """等待 GPU 任务名称，包含已登记但仍在等待 CPU MSA 的请求。"""
     import MSA预处理 as pipeline
-    owned = {int(编号) for 编号 in ids}
+    owned = set(names)
     if not owned:
         return
     已终态作业 = set()
 
     def 校验与回调():
-        nonlocal owned
-        owned = set(pipeline.resolve_ids(owned))
+        pipeline.advance_pending(owned)
         jobs = queue_jobs()
         已终态作业.update(任务["id"] for 任务 in jobs if not 任务.get("is_open", False) and not any((任务.get("task_stats") or {}).get(状态) for 状态 in ("running", "waiting")) and any((任务.get("task_stats") or {}).get(状态) for 状态 in ("finished", "failed", "canceled", "aborted")))
-        tracked = {job["id"]: job for job in jobs if job["id"] in owned}
-        if owned - tracked.keys():
-            raise 任务丢失(owned - tracked.keys())
-        failed = {job_id: job.get("task_stats") for job_id, job in tracked.items()
+        tracked = {job["name"]: job for job in jobs if job.get("name") in owned}
+        missing = owned - tracked.keys()
+        pending_msa = pipeline.waiting_for_msa(missing) if missing else set()
+        if missing - pending_msa:
+            raise 任务丢失(missing - pending_msa)
+        failed = {name: job.get("task_stats") for name, job in tracked.items()
                   if any((job.get("task_stats") or {}).get(state)
                          for state in ("failed", "canceled", "aborted"))}
         if failed:
@@ -324,7 +339,9 @@ def wait(ids, on_poll=None, poll_seconds=15):
         pipeline.ensure_prefetch(jobs)
         if on_poll is not None:
             on_poll(jobs)
-        active = {job_id for job_id, job in tracked.items()
+        if pending_msa:
+            return False
+        active = {name for name, job in tracked.items()
                   if (job.get("task_stats") or {}).get("running")
                   or (job.get("task_stats") or {}).get("waiting")}
         if not active:
@@ -384,8 +401,8 @@ def main():
             env = json.load(f)
         task_root = task_root or os.path.join(
             os.path.dirname(os.path.abspath(rest[0])), "_hq_tasks")
-        ids = submit_all(rest, env, task_root, priority=priority)
-        print("✅ 已提交任务：" + " ".join(str(i) for i in ids))
+        names = submit_all(rest, env, task_root, priority=priority)
+        print("✅ 已提交任务：" + " ".join(names))
     elif op == "wait":
         wait(sys.argv[2:])
         print("✅ 全部任务已到终态")
