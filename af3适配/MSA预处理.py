@@ -276,6 +276,40 @@ def msa_cpu_count():
     return max(1, max(capacity.values(), default=1))
 
 
+MSA最低优先级 = -(2**31)
+
+
+def _降级等待MSA(name, job):
+    """只重提仍在等待的同名 MSA；运行中的任务绝不取消。"""
+    stats = job.get("task_stats") or {}
+    if not stats.get("waiting") or any(stats.get(key) for key in ("running", "finished", "failed", "canceled", "aborted")):
+        return
+    old_id = str(job["id"])
+    details = hq("job", "info", old_id)
+    detail = next(item for item in details if (item.get("info", {}).get("id") or item.get("id")) == int(old_id))
+    submit = next(item["array"] for item in detail.get("submits", []) if item.get("array", {}).get("program"))
+    program = submit["program"]
+    command = ["submit", "--name", name, f"--priority={MSA最低优先级}"]
+    for scheme in submit.get("resources", []):
+        for resource in scheme.get("resources", []):
+            kind = resource["resource"]
+            request = resource["request"]
+            if kind == "cpus" and "Compact" in request:
+                command += ["--cpus", str(int(request["Compact"] / 1000)) if request["Compact"] % 1000 == 0 else str(request["Compact"] / 1000)]
+            elif "Compact" in request:
+                command += ["--resource", f"{kind}={request['Compact']}"]
+    command += ["--cwd", program["cwd"], "--stdout", program["stdout"], "--stderr", program["stderr"], "--", *program["args"]]
+    new_id = hq(*command, output="quiet").strip()
+    latest = hq("job", "info", old_id)
+    current = next(item["info"]["task_stats"] for item in latest if item.get("info", {}).get("id") == int(old_id))
+    if any(current.get(key) for key in ("running", "finished", "failed", "canceled", "aborted")) or not current.get("waiting"):
+        hq("job", "cancel", new_id, output="quiet")
+        print(f"MSA {name} 已在等待期间启动，取消重提 {new_id}，保留原任务 {old_id}", flush=True)
+        return
+    hq("job", "cancel", old_id, output="quiet")
+    print(f"MSA {name} 已降至最低优先级：新 HQ {new_id}，旧等待任务 {old_id} 已取消", flush=True)
+
+
 def submit_msa(sequence, task_root, priority=0):
     state = read_state(sequence)
     if not needed(sequence):
@@ -287,13 +321,19 @@ def submit_msa(sequence, task_root, priority=0):
         if not any(stats.get(k) for k in ("failed", "canceled", "aborted")):
             state["msa_name"] = name
             write_state(sequence, state)
+            if stats.get("waiting"):
+                详情 = hq("job", "info", str(existing["id"]))
+                条目 = next((item for item in 详情 if (item.get("info", {}).get("id") or item.get("id")) == existing["id"]), {})
+                优先级 = next((提交.get("array", {}).get("priority") for 提交 in 条目.get("submits", [])), None)
+                if 优先级 is not None and 优先级 != MSA最低优先级:
+                    _降级等待MSA(name, existing)
             return name
     cpus = max(4, msa_cpu_count())
     directory = _state_root() / (hashlib.sha1(sequence.encode()).hexdigest()[:20] + "_work")
     command = [sys.executable, str(HERE / "MSA预处理.py"), "run", "--sequence", sequence, "--work-dir", str(directory), "--cpus", str(cpus)]
     logs = _state_root() / "logs"
     logs.mkdir(exist_ok=True)
-    result = hq("submit", "--name", name, "--cpus", str(cpus), "--priority", str(max(1000, int(priority) + 1000)), "--stdout", str(logs / "%{JOB_ID}.stdout"), "--stderr", str(logs / "%{JOB_ID}.stderr"), "--", *command, output="quiet")
+    result = hq("submit", "--name", name, "--cpus", str(cpus), f"--priority={MSA最低优先级}", "--stdout", str(logs / "%{JOB_ID}.stdout"), "--stderr", str(logs / "%{JOB_ID}.stderr"), "--", *command, output="quiet")
     state.update({"sequence": sequence, "msa_name": name, "cpus": cpus})
     write_state(sequence, state)
     print(f"MSA 任务 {name}（HQ {result.strip()}）：{cpus} CPU；GPU 等待 MSA 完成", flush=True)
@@ -342,7 +382,8 @@ def bind_prefetch_gpu(sequence, fresh=False):
     return bool(read_state(sequence).get("gpu_pending"))
 
 
-def ensure_prefetch(jobs=None, picker=None):
+def _水位状态(jobs=None):
+    """返回 (目标水位, 占名额的序列状态字典, 账本, 已提交任务名)。"""
     jobs = hq("job", "list", "--all") if jobs is None else jobs
     在线 = [worker for worker in hq("worker", "list") if worker.get("ended") is None]
     目标水位 = len({worker.get("configuration", {}).get("hostname") for worker in 在线}) * 2
@@ -352,14 +393,21 @@ def ensure_prefetch(jobs=None, picker=None):
         (job.get("task_stats") or {}).get(key) for key in ("waiting", "running", "finished")
     )}
 
-    def 未提交请求(state):
-        已提交 = 已提交任务名.union(state.get("submitted_names") or ())
-        return [request for request in state.get("gpu_pending") or () if request["name"] not in 已提交]
+    def 待算请求(state):
+        请求 = {}
+        for request in state.get("gpu_pending") or ():
+            name = request["name"]
+            if not os.path.isfile(request["json_path"]):
+                continue
+            任务 = 账本.get(name)
+            状态 = (任务 or {}).get("task_stats") or {}
+            if any(状态.get(key) for key in ("running", "finished", "failed", "canceled", "aborted")):
+                continue
+            请求[name] = request
+        return list(请求.values())
 
     def 占名额(state, msa在途=False):
-        if state.get("gpu_pending") or state.get("submitted_names"):
-            return bool(未提交请求(state))
-        return msa在途
+        return bool(待算请求(state)) or (msa在途 and not state.get("gpu_pending") and not state.get("submitted_names"))
 
     可供应 = {}
     for state in states:
@@ -370,13 +418,13 @@ def ensure_prefetch(jobs=None, picker=None):
         stats = (job or {}).get("task_stats") or {}
         if any(stats.get(key) for key in ("failed", "canceled", "aborted")):
             continue
-        if stats.get("running") or stats.get("waiting"):
-            if bind_prefetch_gpu(sequence) and 占名额(read_state(sequence), msa在途=True):
-                可供应[sequence] = state
-            continue
-        if not needed(sequence):
-            if bind_prefetch_gpu(sequence) and 占名额(read_state(sequence)):
-                可供应[sequence] = state
+        if 占名额(state, msa在途=bool(stats.get("running") or stats.get("waiting"))):
+            可供应[sequence] = state
+    return 目标水位, 可供应, 账本, 已提交任务名, 待算请求, 占名额
+
+
+def ensure_prefetch(jobs=None, picker=None):
+    目标水位, 可供应, 账本, 已提交任务名, 待算请求, 占名额 = _水位状态(jobs)
     sys.path.insert(0, str(HERE.parent))
     import 小肽数据库 as database
     import 小肽优化_无限 as search
@@ -386,25 +434,34 @@ def ensure_prefetch(jobs=None, picker=None):
         peptide_sequence = entry.get("peptide")
         if not peptide_sequence or peptide_sequence in 可供应 or needed(peptide_sequence):
             continue
+        已有状态 = read_state(peptide_sequence)
+        if 已有状态.get("gpu_pending") or 已有状态.get("submitted_names"):
+            if 占名额(已有状态):
+                可供应[peptide_sequence] = 已有状态
+            continue
         row = rows.get(tag) or {}
         if any(row.get(f"iptm_{target.lower()}") is not None for target in database.PRODUCT_TARGETS):
             continue
         if bind_prefetch_gpu(peptide_sequence) and 占名额(read_state(peptide_sequence)):
             可供应[peptide_sequence] = {"sequence": peptide_sequence, "ready": True}
-    for state in states:
-        if len(可供应) >= 目标水位:
+    if len(可供应) >= 目标水位:
+        return next(iter(可供应.values()), None)
+    剩余名额 = max(0, 目标水位 - len(可供应))
+    for state in _read_states():
+        if 剩余名额 <= 0:
             break
         seq = state.get("sequence")
-        if (not seq or seq in 可供应 or state.get("msa_name") in 账本
-                or not 占名额(state, msa在途=True) or not needed(seq)):
+        if not seq or state.get("msa_name") in 账本 or not needed(seq) or not 占名额(state):
             continue
-        if state.get("gpu_pending"):
-            priorities = [request["priority"] for request in 未提交请求(state) if os.path.isfile(request["json_path"])]
-            if not priorities or not submit_msa(seq, str(_state_root()), max(priorities)):
-                continue
-        elif not bind_prefetch_gpu(seq):
+        请求 = 待算请求(state)
+        未提交 = [request for request in 请求 if request["name"] not in 已提交任务名.union(state.get("submitted_names") or ())]
+        if not 请求 or not 未提交:
             continue
-        可供应[seq] = read_state(seq)
+        priorities = [request["priority"] for request in 未提交]
+        if not submit_msa(seq, str(_state_root()), max(priorities)):
+            continue
+        可供应[seq] = state
+        剩余名额 -= 1
         print(f"按水位恢复待算小肽 MSA：{seq[:16]}…", flush=True)
     if len(可供应) >= 目标水位:
         return next(iter(可供应.values()), None)
@@ -422,22 +479,28 @@ def ensure_prefetch(jobs=None, picker=None):
 
 
 def advance_pending(waiting_names=None):
-    """放行缓存已就绪的 GPU 请求，返回本轮放行的名称。"""
+    """按请求状态放行缓存就绪的 GPU：等待占位，运行/完成释放，缺失才重提。"""
     import af3任务 as adapter
     released = []
     states = _read_states()
     if not states:
         return released
-    活动任务 = 名字到任务()
+    if waiting_names:
+        目标水位, 可供应, 账本, 已提交任务名, 待算请求, 占名额 = _水位状态()
+        活动任务 = 账本
+    else:
+        活动任务 = 名字到任务()
     requeue_lost(活动任务, states)
     for state in states:
         sequence = state.get("sequence")
         if not sequence:
             continue
+        if waiting_names is not None and len(可供应) >= 目标水位 and sequence not in 可供应:
+            continue
         submitted = list(state.get("submitted_names") or ())
         submitted_set = set(submitted)
         requests = state.get("gpu_pending") or []
-        pending = [request for request in requests if request["name"] not in submitted_set]
+        pending = [request for request in requests if request["name"] not in submitted_set or request["name"] not in 活动任务]
         if not pending:
             continue
         msa_name = state.get("msa_name")
