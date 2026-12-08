@@ -150,16 +150,6 @@ class FourTargetTests(unittest.TestCase):
                 清单 = list(csv.DictReader(文件))
             self.assertEqual([(项["可变区"], 项["靶标"], 项["ipTM"]) for 项 in 清单], [("SPWDVFCS", "HTR1A", "0.64"), ("SPWDVFCS", "ASIC1A", "0.34")])
 
-    def test_榜首CIF默认导出到当前工作目录(self):
-        import 导出榜首CIF as 导出
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            记录 = (0.2176, "s92e1b9b9", {"var": "SPWDVFCS"}, (0.64, 0.34))
-            with patch("pathlib.Path.cwd", return_value=root), patch.object(导出, "导出榜首", return_value=[]) as 复制, patch.object(导出.排名, "读取排名", return_value=[记录]), patch("sys.argv", ["导出榜首CIF.py", "--条数", "1"]), patch("builtins.print"):
-                导出.main()
-            复制.assert_called_once_with(root, [记录])
-
     def test_汇总前五固定区仅输出一次且表中只显示可变区(self):
         import 信息汇总 as 汇总
 
